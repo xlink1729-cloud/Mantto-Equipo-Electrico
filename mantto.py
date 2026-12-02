@@ -65,14 +65,20 @@ UMBRALES = {
 
 ESTATUS_CATALOGO = ["Operativo", "En Mantenimiento", "Fuera de Servicio", "Standby", "Baja"]
 ESTATUS_EVENTO_ACTIVO = ("Abierto", "En Revisión")
+# Bloqueo (LOTO) por mantenimiento programado: no es una falla, así que no cuenta como alerta
+TIPO_BLOQUEO = "Bloqueo / mantenimiento programado"
 TIPOS_EVENTO = [
     "Desconexión por daño mecánico",
     "Falla eléctrica / Sobrevoltaje",
     "Paro de emergencia",
     "Mantenimiento no programado",
     "Fuga o Sobrecalentamiento",
+    TIPO_BLOQUEO,
     "Otro",
 ]
+# Frecuencias de revisión (días) para el panel de pendientes; se pueden cambiar en el propio panel
+FRECUENCIAS_DIAS = {"inspeccion": 30, "termografia": 90, "aislamiento": 365}
+DIAS_EVENTO_ANTIGUO = 7
 SEVERIDADES = ["Baja", "Media", "Alta", "Crítica"]
 MAX_INTENTOS = 3
 TIEMPO_BLOQUEO_MINUTOS = 15
@@ -135,6 +141,8 @@ def reset_form(base: str):
 def limpiar_cache():
     st.cache_data.clear()
     st.session_state.pop("pdf_catalogo", None)
+    for k in [k for k in list(st.session_state.keys()) if str(k).startswith("pdf_hv_")]:
+        st.session_state.pop(k, None)
 
 
 def validar_password(pwd: str):
@@ -335,6 +343,8 @@ def inicializar_bd():
 
     # Migraciones ligeras para bases creadas con versiones anteriores
     columnas_extra = [
+        # Hora real de cierre del evento (para calcular horas fuera de servicio / bloqueo)
+        "ALTER TABLE registro_eventos ADD COLUMN IF NOT EXISTS fecha_cierre TIMESTAMP;",
         # Tablas creadas con versiones viejas pueden no tener 'id'. SERIAL lo rellena en las filas existentes.
         "ALTER TABLE catalogo_equipos ADD COLUMN IF NOT EXISTS id SERIAL;",
         "ALTER TABLE catalogo_equipos ADD COLUMN IF NOT EXISTS ubicacion VARCHAR(150);",
@@ -699,8 +709,33 @@ def diagnostico_aislamiento(r40, r_1min, pi_val):
     return "EXCELENTE"
 
 
-def clasificar_equipo(row, ids_criticos: set, ids_con_evento: set) -> str:
-    """Semáforo de un equipo. El estatus del catálogo es manual; las alertas se derivan de los eventos abiertos."""
+def formatear_duracion(td) -> str:
+    """Duración legible (ej. '5 h 30 min' o '2 d 4 h')."""
+    if td is None or pd.isna(td):
+        return "—"
+    minutos = int(td.total_seconds() // 60)
+    if minutos < 0:
+        return "—"
+    dias, resto = divmod(minutos, 1440)
+    horas, mins = divmod(resto, 60)
+    if dias:
+        return f"{dias} d {horas} h"
+    if horas:
+        return f"{horas} h {mins} min"
+    return f"{mins} min"
+
+
+def duracion_evento(fecha_hora, fecha_cierre):
+    """Tiempo entre el inicio y el cierre del evento; None si no hay cierre con hora o es incoherente."""
+    if pd.isna(fecha_hora) or pd.isna(fecha_cierre):
+        return None
+    td = pd.to_datetime(fecha_cierre) - pd.to_datetime(fecha_hora)
+    return td if td.total_seconds() >= 0 else None
+
+
+def clasificar_equipo(row, ids_criticos: set, ids_con_evento: set, ids_bloqueo: frozenset = frozenset()) -> str:
+    """Semáforo de un equipo. El estatus del catálogo es manual; las alertas se derivan de los eventos abiertos
+    (los bloqueos por mantenimiento programado se muestran aparte y no cuentan como alerta)."""
     est_cat = str(row.get("estatus", "") or "").lower().strip()
     serial = _s(row.get("no_serie")).strip()
     codigo = _s(row.get("codigo_equipo")).strip()
@@ -714,6 +749,8 @@ def clasificar_equipo(row, ids_criticos: set, ids_con_evento: set) -> str:
         return "critico"
     if serial and serial in ids_con_evento:
         return "alerta"
+    if serial and serial in ids_bloqueo:
+        return "bloqueo"
     if "mantenimiento" in est_cat:
         return "mantenimiento"
     return "ok"
@@ -783,7 +820,7 @@ def obtener_eventos():
 
 @st.cache_data(ttl=60)
 def obtener_eventos_activos():
-    query = text("SELECT equipo, severidad, tipo_evento FROM registro_eventos WHERE estatus IN ('Abierto', 'En Revisión');")
+    query = text("SELECT id, equipo, severidad, tipo_evento, fecha_hora, estatus FROM registro_eventos WHERE estatus IN ('Abierto', 'En Revisión');")
     with engine.connect() as conn:
         return pd.read_sql(query, conn)
 
@@ -798,6 +835,7 @@ def obtener_equipos():
     return df
 
 
+@st.cache_data(ttl=300)
 def obtener_pruebas_aislamiento():
     try:
         query = text("SELECT * FROM pruebas_aislamiento ORDER BY fecha_hora DESC;")
@@ -980,6 +1018,235 @@ def generar_pdf_catalogo_general(df_equipos):
     return buffer
 
 
+def mapa_nombre_a_sn(df_cat) -> dict:
+    """Nombre en mayúsculas (S/N o nombre de posición) -> S/N del catálogo.
+    Permite ligar a un motor también los registros antiguos capturados con el nombre de la posición.
+    Si un nombre es a la vez S/N de un motor y posición de otro, gana el S/N."""
+    mapa = {}
+    if df_cat is None or df_cat.empty:
+        return mapa
+    for _, r in df_cat.iterrows():
+        sn, cod = _s(r.get("no_serie")).strip(), _s(r.get("codigo_equipo")).strip()
+        if sn and cod:
+            mapa[cod.upper()] = sn
+    for _, r in df_cat.iterrows():
+        sn = _s(r.get("no_serie")).strip()
+        if sn:
+            mapa[sn.upper()] = sn
+    return mapa
+
+
+def ultima_fecha_por_motor(df, col_nombre, col_fecha, mapa) -> dict:
+    """S/N -> fecha más reciente de sus registros. Ignora nombres que no se pueden ligar a un motor del catálogo."""
+    if df is None or df.empty or col_nombre not in df.columns or col_fecha not in df.columns:
+        return {}
+    d = df[[col_nombre, col_fecha]].copy()
+    d["sn"] = d[col_nombre].astype(str).str.strip().str.upper().map(mapa)
+    d[col_fecha] = pd.to_datetime(d[col_fecha], errors="coerce")
+    d = d.dropna(subset=["sn", col_fecha])
+    return {} if d.empty else d.groupby("sn")[col_fecha].max().to_dict()
+
+
+def calcular_vencidos(df_cat, ultimas: dict, dias_limite: int, hoy_fecha, estatus_incluidos=("operativo",)) -> pd.DataFrame:
+    """Motores con S/N cuyo último registro es más viejo que `dias_limite` o que nunca tienen registro."""
+    columnas = ["S/N", "Posición", "Último registro", "Días sin registro"]
+    filas = []
+    if df_cat is not None and not df_cat.empty:
+        for _, r in df_cat.iterrows():
+            sn = _s(r.get("no_serie")).strip()
+            est = _s(r.get("estatus")).strip().lower() or "operativo"
+            if not sn or est not in estatus_incluidos:
+                continue
+            ult = ultimas.get(sn)
+            if ult is None or pd.isna(ult):
+                dias, ult_txt = None, "Sin registros"
+            else:
+                dias = (pd.Timestamp(hoy_fecha).normalize() - pd.Timestamp(ult).normalize()).days
+                if dias <= dias_limite:
+                    continue
+                ult_txt = pd.Timestamp(ult).strftime("%d/%m/%Y")
+            filas.append({"S/N": sn, "Posición": _s(r.get("codigo_equipo")).strip(),
+                          "Último registro": ult_txt, "Días sin registro": dias})
+    df = pd.DataFrame(filas, columns=columnas)
+    return df.sort_values("Días sin registro", ascending=False, na_position="first").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300)
+def obtener_nombres_historial():
+    """Nombres con los que hay historial (inspecciones, eventos, termografías, aislamiento) y cuántos registros tiene cada uno."""
+    tablas = [
+        ("Inspecciones", "inspecciones_bombas", "equipo"),
+        ("Eventos", "registro_eventos", "equipo"),
+        ("Termografías", "inspecciones_termograficas", "equipo_id"),
+        ("Aislamiento", "pruebas_aislamiento", "equipo"),
+    ]
+    partes = [
+        f"SELECT TRIM({col}) AS nombre, '{etq}' AS tabla, COUNT(*) AS n FROM {tabla} "
+        f"WHERE {col} IS NOT NULL AND TRIM({col}) <> '' GROUP BY TRIM({col})"
+        for etq, tabla, col in tablas
+    ]
+    try:
+        with engine.connect() as conn:
+            return pd.read_sql(text(" UNION ALL ".join(partes)), conn)
+    except Exception as e:
+        logger.warning(f"No se pudieron consultar los nombres del historial: {e}")
+        return pd.DataFrame(columns=["nombre", "tabla", "n"])
+
+
+def filtrar_por_sn(df, col, sn):
+    """Filas de un DataFrame cuyo campo `col` coincide con el S/N (vacío si no hay datos o falta la columna)."""
+    if df is None or df.empty or col not in df.columns:
+        return pd.DataFrame()
+    return df[df[col].astype(str).str.strip() == str(sn).strip()].copy()
+
+
+def generar_pdf_hoja_vida(motor, df_mov, df_ev, df_insp, df_aisla, df_termo):
+    """Hoja de vida de un motor (todo ligado a su S/N): placa, movimientos, eventos, inspecciones,
+    pruebas de aislamiento y termografías. Devuelve un BytesIO con el PDF."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=30)
+    styles = getSampleStyleSheet()
+    gris = colors.HexColor('#64748B')
+
+    title_style = ParagraphStyle('HVTitle', parent=styles['Heading1'], fontSize=16, textColor=colors.HexColor('#1E293B'), spaceAfter=2)
+    sub_style = ParagraphStyle('HVSub', parent=styles['Normal'], fontSize=8.5, textColor=gris, spaceAfter=6)
+    h2 = ParagraphStyle('HVH2', parent=styles['Heading2'], fontSize=11, textColor=colors.HexColor('#1E293B'), spaceBefore=10, spaceAfter=4)
+    note_style = ParagraphStyle('HVNote', parent=styles['Normal'], fontSize=7.5, textColor=gris, spaceBefore=2)
+    cell = ParagraphStyle('HVCell', parent=styles['Normal'], fontSize=7.5, leading=9)
+    head = ParagraphStyle('HVHead', parent=styles['Normal'], fontSize=7.5, leading=9, fontName='Helvetica-Bold', textColor=colors.white)
+    lab = ParagraphStyle('HVLab', parent=styles['Normal'], fontSize=8, leading=10, fontName='Helvetica-Bold', textColor=colors.HexColor('#334155'))
+
+    def P(v, estilo=cell):
+        return Paragraph(esc_xml(_s(v)), estilo)
+
+    def num(v, nd=1, suf=""):
+        f = _f(v, None)
+        return "-" if f is None else f"{f:.{nd}f}{suf}"
+
+    def fch(v, fmt="%d/%m/%Y"):
+        try:
+            return "-" if pd.isna(v) else pd.to_datetime(v).strftime(fmt)
+        except Exception:
+            return "-"
+
+    def corto(v, n=170):
+        s = _s(v).replace("\n", " ").strip()
+        return s if len(s) <= n else s[:n - 1] + "…"
+
+    def tabla(encabezados, filas, anchos):
+        data = [[Paragraph(esc_xml(h), head) for h in encabezados]] + filas
+        t = Table(data, colWidths=anchos, repeatRows=1)
+        t.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E293B')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F8FAFC')]),
+            ('TOPPADDING', (0, 0), (-1, -1), 3), ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ]))
+        return t
+
+    sn = _s(motor.get("no_serie")).strip()
+    story = [
+        Paragraph(f"HOJA DE VIDA DEL MOTOR — S/N {esc_xml(sn)}", title_style),
+        Paragraph(f"Posición actual: {esc_xml(_s(motor.get('codigo_equipo')))} · Generado: {ahora().strftime('%d/%m/%Y %H:%M')}", sub_style),
+    ]
+
+    # --- 1. Datos de placa e instalación ---
+    story.append(Paragraph("1. Datos de placa e instalación", h2))
+    cable = f"{int(_f(motor.get('conductores_por_fase'), 1) or 1)}x {_s(motor.get('calibre_cable')) or '-'} ({_s(motor.get('material_conductor')) or '-'})"
+    pares = [
+        ("Ubicación", _s(motor.get("ubicacion")) or "-"), ("Estatus", _s(motor.get("estatus")) or "-"),
+        ("Marca / Modelo", _s(motor.get("marca_modelo")) or "-"), ("Armazón", _s(motor.get("frame")) or "-"),
+        ("Potencia", f"{num(motor.get('potencia_hp'), 0)} HP"), ("Voltaje nominal", f"{num(motor.get('voltaje_nom'), 0)} V"),
+        ("Corriente nominal (FLA)", f"{num(motor.get('corriente_nom'), 1)} A"), ("RPM", num(motor.get("rpm"), 0)),
+        ("Factor de servicio", num(motor.get("factor_servicio"), 2)), ("ITM principal", f"{num(motor.get('breaker_amp'), 0)} A"),
+        ("Balero superior", _s(motor.get("balero_superior")) or "-"), ("Balero inferior", _s(motor.get("balero_inferior")) or "-"),
+        ("Ajuste de protección", f"{num(motor.get('overload_setting'), 0)} A"), ("Alimentación", cable),
+        ("Distancia a CCM", f"{num(motor.get('distancia_m'), 0)} m"), ("Observaciones", corto(motor.get("observaciones"), 120) or "-"),
+    ]
+    filas_placa = []
+    for i in range(0, len(pares), 2):
+        a, b = pares[i], pares[i + 1]
+        filas_placa.append([Paragraph(esc_xml(a[0]), lab), P(a[1]), Paragraph(esc_xml(b[0]), lab), P(b[1])])
+    t_placa = Table(filas_placa, colWidths=[95, 175, 95, 175])
+    t_placa.setStyle(TableStyle([
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#F1F5F9')), ('BACKGROUND', (2, 0), (2, -1), colors.HexColor('#F1F5F9')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+    ]))
+    story.append(t_placa)
+
+    # --- 2. Movimientos ---
+    story.append(Paragraph("2. Movimientos (posiciones y reubicaciones)", h2))
+    if df_mov is None or df_mov.empty:
+        story.append(Paragraph("Sin movimientos registrados.", note_style))
+    else:
+        filas = [[P(fch(m["fecha_hora"], "%d/%m/%Y %H:%M")), P(m["tipo_movimiento"]), P(m["posicion_anterior"] or "-"),
+                  P(m["posicion_nueva"] or "-"), P(corto(m["motivo"], 140))] for _, m in df_mov.sort_values("fecha_hora").iterrows()]
+        story.append(tabla(["Fecha", "Movimiento", "De", "A", "Motivo"], filas, [75, 95, 65, 65, 252]))
+
+    # --- 3. Eventos ---
+    story.append(Paragraph("3. Eventos y bitácora", h2))
+    if df_ev is None or df_ev.empty:
+        story.append(Paragraph("Sin eventos registrados.", note_style))
+    else:
+        filas, horas_bloqueo, horas_falla = [], 0.0, 0.0
+        for _, e in df_ev.sort_values("fecha_hora").iterrows():
+            dur = duracion_evento(e["fecha_hora"], e.get("fecha_cierre"))
+            if dur is not None:
+                if e["tipo_evento"] == TIPO_BLOQUEO:
+                    horas_bloqueo += dur.total_seconds() / 3600.0
+                else:
+                    horas_falla += dur.total_seconds() / 3600.0
+            filas.append([P(fch(e["fecha_hora"], "%d/%m/%Y %H:%M")), P(e["tipo_evento"]), P(e["severidad"]), P(e["estatus"]),
+                          P(formatear_duracion(dur) if dur is not None else "-"), P(corto(e["descripcion"]))])
+        story.append(tabla(["Fecha", "Tipo", "Sev.", "Estatus", "Duración", "Descripción"], filas, [75, 100, 40, 50, 50, 237]))
+        story.append(Paragraph(
+            f"Total de eventos: {len(df_ev)} · Horas por falla/otros (eventos cerrados con hora): {horas_falla:.1f} · "
+            f"Horas de bloqueo programado: {horas_bloqueo:.1f}", note_style))
+
+    # --- 4. Inspecciones eléctricas ---
+    story.append(Paragraph("4. Inspecciones eléctricas (últimas 15)", h2))
+    if df_insp is None or df_insp.empty:
+        story.append(Paragraph("Sin inspecciones registradas.", note_style))
+    else:
+        recientes = df_insp.sort_values(["fecha", "id"], ascending=False).head(15)
+        filas = [[P(fch(r["fecha"])), P(num(r.get("i_promedio"), 1)), P(num(r.get("desbalance_i"), 2, " %")),
+                  P(num(r.get("factor_carga"), 1, " %")), P(num(r.get("v_n_tierra"), 2)), P(r.get("estado")),
+                  P(corto(r.get("observaciones"), 80))] for _, r in recientes.iterrows()]
+        story.append(tabla(["Fecha", "I prom (A)", "Desb. I", "F. carga", "V N-T (V)", "Estado", "Observaciones"], filas, [60, 55, 55, 55, 55, 60, 212]))
+        story.append(Paragraph(f"Total de inspecciones ligadas a este S/N: {len(df_insp)}", note_style))
+
+    # --- 5. Aislamiento ---
+    story.append(Paragraph("5. Pruebas de aislamiento (últimas 10)", h2))
+    if df_aisla is None or df_aisla.empty:
+        story.append(Paragraph("Sin pruebas registradas.", note_style))
+    else:
+        rec = df_aisla.sort_values("fecha_hora", ascending=False).head(10)
+        filas = [[P(fch(r["fecha_hora"])), P(num(r.get("voltaje_prueba_v"), 0)), P(num(r.get("temp_devanado_c"), 1)),
+                  P(num(r.get("r_1min_mohm"), 1)), P(num(r.get("r_40c_mohm"), 1)), P(num(r.get("pi"), 2)),
+                  P(num(r.get("dar"), 2)), P(r.get("diagnostico"))] for _, r in rec.iterrows()]
+        story.append(tabla(["Fecha", "V prueba", "T dev. (°C)", "R 1min (Mohm)", "R40 (Mohm)", "PI", "DAR", "Diagnóstico"], filas, [60, 50, 60, 70, 65, 45, 45, 157]))
+
+    # --- 6. Termografías ---
+    story.append(Paragraph("6. Termografías (últimas 10)", h2))
+    if df_termo is None or df_termo.empty:
+        story.append(Paragraph("Sin termografías registradas.", note_style))
+    else:
+        rec = df_termo.sort_values(["fecha_inspeccion", "id"], ascending=False).head(10)
+        filas = [[P(fch(r["fecha_inspeccion"])), P(r["punto_medicion"]), P(num(r.get("hot_spot"), 1)),
+                  P(num(r.get("delta_ambiente"), 1)), P(r.get("estado"))] for _, r in rec.iterrows()]
+        story.append(tabla(["Fecha", "Punto", "Hot spot (°C)", "Dif. vs ambiente (°C)", "Estado"], filas, [65, 195, 80, 110, 102]))
+
+    story.append(Paragraph(
+        "Incluye únicamente registros ligados a este S/N. Los registros antiguos capturados con el nombre de la posición "
+        "no aparecen hasta ligarlos al motor.", note_style))
+
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
+
 def aplicar_filtros_tabla(df: pd.DataFrame, col_fecha: str = "fecha", key_suffix: str = "default") -> pd.DataFrame:
     if df.empty:
         return df
@@ -1106,24 +1373,29 @@ if opcion == "Dashboard & KPIs":
     # KPIS Y SEMÁFORO (el estado se DERIVA de los eventos abiertos)
     # ---------------------------------------------------------
     if df_ev_activos.empty:
-        ids_criticos, ids_con_evento = set(), set()
+        ids_criticos, ids_con_evento, ids_bloqueo, ids_todos_activos = set(), set(), set(), set()
     else:
-        ids_con_evento = set(df_ev_activos["equipo"].astype(str).str.strip())
+        # Los bloqueos por mantenimiento programado no son fallas: se separan de las alertas
+        df_ev_alerta = df_ev_activos[df_ev_activos["tipo_evento"] != TIPO_BLOQUEO]
+        df_ev_bloqueo = df_ev_activos[df_ev_activos["tipo_evento"] == TIPO_BLOQUEO]
+        ids_todos_activos = set(df_ev_activos["equipo"].astype(str).str.strip())
+        ids_con_evento = set(df_ev_alerta["equipo"].astype(str).str.strip())
         ids_criticos = set(
-            df_ev_activos.loc[df_ev_activos["severidad"].isin(["Alta", "Crítica"]), "equipo"].astype(str).str.strip()
+            df_ev_alerta.loc[df_ev_alerta["severidad"].isin(["Alta", "Crítica"]), "equipo"].astype(str).str.strip()
         )
+        ids_bloqueo = set(df_ev_bloqueo["equipo"].astype(str).str.strip())
 
-    conteo = {"fuera": 0, "standby": 0, "critico": 0, "alerta": 0, "mantenimiento": 0, "ok": 0}
+    conteo = {"fuera": 0, "standby": 0, "critico": 0, "alerta": 0, "bloqueo": 0, "mantenimiento": 0, "ok": 0}
     clasificacion = {}
     if not df_equipos.empty:
         for _, row in df_equipos.iterrows():
-            cat = clasificar_equipo(row, ids_criticos, ids_con_evento)
-            clasificacion[str(row["no_serie"]).strip()] = cat
+            cat = clasificar_equipo(row, ids_criticos, ids_con_evento, frozenset(ids_bloqueo))
+            clasificacion[_s(row["no_serie"]).strip()] = cat
             conteo[cat] += 1
 
-    if ids_con_evento:
+    if ids_todos_activos:
         seriales_cat = set(df_equipos_todos["no_serie"].astype(str).str.strip()) if not df_equipos_todos.empty else set()
-        huerfanos = sorted(ids_con_evento - seriales_cat)
+        huerfanos = sorted(ids_todos_activos - seriales_cat)
         if huerfanos:
             st.warning(
                 "Hay eventos abiertos ligados a un identificador que no es un S/N del catálogo "
@@ -1163,9 +1435,18 @@ if opcion == "Dashboard & KPIs":
     with kpi5:
         st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Alertas Activas</div><div class='kpi-value' style='color:#eab308;'>{total_alertas_activas}</div><span class='kpi-status status-warning'>⚠️ {alertas_criticas} crítica(s)</span></div>", unsafe_allow_html=True)
 
+    if conteo["bloqueo"]:
+        pos_bloq = [
+            str(r["codigo_equipo"]).strip() for _, r in df_equipos.iterrows()
+            if clasificacion.get(_s(r["no_serie"]).strip()) == "bloqueo"
+        ]
+        st.info(f"🔒 Bloqueados por mantenimiento programado ({conteo['bloqueo']}): {', '.join(pos_bloq)}. No cuentan como alerta.")
+
     st.markdown("<br><br>", unsafe_allow_html=True)
 
-    tab_fleet, tab_radar, tab_scatter = st.tabs(["🎛️ Estado de Equipos (Semáforo)", "📐 Diagrama Fasorial", "📈 Factor de Carga vs. Salud"])
+    tab_fleet, tab_radar, tab_scatter, tab_pend = st.tabs([
+        "🎛️ Estado de Equipos (Semáforo)", "📐 Diagrama Fasorial", "📈 Factor de Carga vs. Salud", "📌 Pendientes"
+    ])
 
     # --- Semáforo por área ---
     with tab_fleet:
@@ -1181,6 +1462,7 @@ if opcion == "Dashboard & KPIs":
                 "standby": ("eq-border-standby", "⏸️ Standby"),
                 "critico": ("eq-border-danger", "🚨 Alerta crítica (evento abierto)"),
                 "alerta": ("eq-border-warning", "⚠️ Evento abierto"),
+                "bloqueo": ("eq-border-standby", "🔒 Bloqueado (mantenimiento programado)"),
                 "mantenimiento": ("eq-border-warning", "🛠️ En Mantenimiento"),
                 "ok": ("eq-border-ok", None),
             }
@@ -1336,6 +1618,137 @@ if opcion == "Dashboard & KPIs":
                 fig_db.add_hline(y=UMBRALES["desb_i_adv"], line_dash="dash", line_color="#eab308", annotation_text="Alerta (5%)")
                 fig_db.add_hline(y=UMBRALES["desb_i_crit"], line_dash="dash", line_color="#ef4444", annotation_text="Crítico (10%)")
                 st.plotly_chart(fig_db, use_container_width=True)
+
+    # --- Pendientes: se calcula con la información actual, sin depender del rango de fechas de arriba ---
+    with tab_pend:
+        st.subheader("📌 Pendientes")
+        st.caption("Se calcula con la información actual (no depende del rango de fechas de arriba). "
+                   "Las frecuencias de revisión son un criterio de planta: ajústalas aquí según tu programa.")
+
+        mapa_sn = mapa_nombre_a_sn(df_equipos_todos)
+        pos_por_sn = {
+            _s(r["no_serie"]).strip(): _s(r["codigo_equipo"]).strip()
+            for _, r in df_equipos_todos.iterrows() if _s(r["no_serie"]).strip()
+        } if not df_equipos_todos.empty else {}
+
+        # 1) Eventos abiertos / en revisión, con el tiempo que llevan abiertos
+        df_ev_pend = pd.DataFrame()
+        if not df_ev_activos.empty:
+            df_ev_pend = df_ev_activos.copy()
+            df_ev_pend["_td"] = ahora() - pd.to_datetime(df_ev_pend["fecha_hora"])
+            df_ev_pend["_dias"] = df_ev_pend["_td"].dt.days.clip(lower=0)
+            df_ev_pend = df_ev_pend.sort_values("_dias", ascending=False)
+
+        n_bloqueos_act = int((df_ev_pend["tipo_evento"] == TIPO_BLOQUEO).sum()) if not df_ev_pend.empty else 0
+        n_ev_fallas = len(df_ev_pend) - n_bloqueos_act
+        n_ev_viejos = int(((df_ev_pend["_dias"] >= DIAS_EVENTO_ANTIGUO) & (df_ev_pend["tipo_evento"] != TIPO_BLOQUEO)).sum()) if not df_ev_pend.empty else 0
+
+        # 2) Última lectura de cada motor fuera de límite
+        df_fuera = pd.DataFrame()
+        if not df_insp_all.empty:
+            d_ult = df_insp_all.copy()
+            d_ult["sn"] = d_ult["equipo"].astype(str).str.strip().str.upper().map(mapa_sn)
+            d_ult["fecha_dt"] = pd.to_datetime(d_ult["fecha"], errors="coerce")
+            d_ult = d_ult.dropna(subset=["sn", "fecha_dt"]).sort_values(["fecha_dt", "id"]).drop_duplicates("sn", keep="last")
+            df_fuera = d_ult[d_ult["estado"].isin(["Crítico", "Advertencia"])]
+            # Solo motores que siguen instalados (no Baja)
+            sns_activos = set(df_equipos["no_serie"].astype(str).str.strip()) if not df_equipos.empty else set()
+            df_fuera = df_fuera[df_fuera["sn"].isin(sns_activos)]
+
+        # 3) Revisiones vencidas (inspección eléctrica, termografía, aislamiento)
+        st.markdown("##### ⏱️ Frecuencia de revisión")
+        c_fr1, c_fr2, c_fr3 = st.columns(3)
+        dias_insp = c_fr1.number_input("Inspección eléctrica cada (días)", min_value=1, value=FRECUENCIAS_DIAS["inspeccion"], step=1, key="frec_insp")
+        dias_term = c_fr2.number_input("Termografía cada (días)", min_value=1, value=FRECUENCIAS_DIAS["termografia"], step=1, key="frec_term")
+        dias_aisl = c_fr3.number_input("Prueba de aislamiento cada (días)", min_value=1, value=FRECUENCIAS_DIAS["aislamiento"], step=1, key="frec_aisl")
+        incluir_standby = st.checkbox("Incluir motores en Standby en las revisiones vencidas", value=False, key="pend_standby")
+        estatus_rev = ("operativo", "standby") if incluir_standby else ("operativo",)
+
+        hoy_f = hoy()
+        v_insp = calcular_vencidos(df_equipos, ultima_fecha_por_motor(df_insp_all, "equipo", "fecha", mapa_sn), dias_insp, hoy_f, estatus_rev)
+        v_term = calcular_vencidos(df_equipos, ultima_fecha_por_motor(obtener_termografias(), "equipo_id", "fecha_inspeccion", mapa_sn), dias_term, hoy_f, estatus_rev)
+        v_aisl = calcular_vencidos(df_equipos, ultima_fecha_por_motor(obtener_pruebas_aislamiento(), "equipo", "fecha_hora", mapa_sn), dias_aisl, hoy_f, estatus_rev)
+
+        # Resumen
+        st.markdown("<br>", unsafe_allow_html=True)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Eventos abiertos", n_ev_fallas, delta=f"{n_ev_viejos} con ≥{DIAS_EVENTO_ANTIGUO} días" if n_ev_viejos else None, delta_color="inverse")
+        m2.metric("🔒 Bloqueos activos", n_bloqueos_act)
+        m3.metric("Lecturas fuera de límite", len(df_fuera))
+        m4.metric("Revisiones vencidas", len(v_insp) + len(v_term) + len(v_aisl))
+
+        # --- Detalle ---
+        st.markdown("##### 1. Eventos abiertos y bloqueos")
+        if df_ev_pend.empty:
+            st.success("No hay eventos abiertos. ✅")
+        else:
+            vista_ev = pd.DataFrame({
+                "ID": df_ev_pend["id"].astype(int),
+                "S/N": df_ev_pend["equipo"].astype(str).str.strip(),
+                "Posición actual": df_ev_pend["equipo"].astype(str).str.strip().map(pos_por_sn).fillna(""),
+                "Tipo": df_ev_pend["tipo_evento"],
+                "Severidad": df_ev_pend["severidad"],
+                "Estatus": df_ev_pend["estatus"],
+                "Desde": pd.to_datetime(df_ev_pend["fecha_hora"]).dt.strftime("%d/%m/%Y %H:%M"),
+                "Tiempo abierto": df_ev_pend["_td"].apply(formatear_duracion),
+            })
+            st.dataframe(vista_ev, use_container_width=True, hide_index=True)
+            if n_ev_viejos:
+                st.warning(f"{n_ev_viejos} evento(s) llevan {DIAS_EVENTO_ANTIGUO} días o más abiertos: confirma si ya se pueden cerrar o actualiza su estatus.")
+
+        st.markdown("##### 2. Motores cuya última lectura está fuera de límite")
+        if df_fuera.empty:
+            st.success("Todas las últimas lecturas están dentro de límite. ✅")
+        else:
+            vista_fuera = pd.DataFrame({
+                "S/N": df_fuera["sn"],
+                "Posición actual": df_fuera["sn"].map(pos_por_sn).fillna(""),
+                "Fecha": df_fuera["fecha_dt"].dt.strftime("%d/%m/%Y"),
+                "Estado": df_fuera["estado"],
+                "Desbal. I (%)": df_fuera["desbalance_i"].round(2),
+                "Factor carga (%)": df_fuera["factor_carga"].round(1),
+            }).sort_values("Estado")
+            st.dataframe(vista_fuera, use_container_width=True, hide_index=True)
+
+        st.markdown("##### 3. Revisiones vencidas")
+        for titulo, df_v, dias_lim in (
+            ("Inspección eléctrica", v_insp, dias_insp),
+            ("Termografía", v_term, dias_term),
+            ("Prueba de aislamiento", v_aisl, dias_aisl),
+        ):
+            with st.expander(f"{titulo}: {len(df_v)} motor(es) vencido(s) (más de {dias_lim} días)", expanded=False):
+                if df_v.empty:
+                    st.success("Todo al corriente. ✅")
+                else:
+                    st.dataframe(df_v, use_container_width=True, hide_index=True)
+
+        st.markdown("##### 4. Calidad de datos")
+        sin_sn_lista = df_equipos[df_equipos["no_serie"].astype(str).str.strip() == ""]["codigo_equipo"].astype(str).tolist() if not df_equipos.empty else []
+        sin_fla_lista = []
+        if not df_equipos.empty:
+            fla_serie = pd.to_numeric(df_equipos["corriente_nom"], errors="coerce")
+            sin_fla_lista = df_equipos[(fla_serie.isna()) | (fla_serie <= 0)]["codigo_equipo"].astype(str).tolist()
+        c_cd1, c_cd2 = st.columns(2)
+        with c_cd1:
+            if sin_sn_lista:
+                st.warning(f"**Sin S/N ({len(sin_sn_lista)}):** {', '.join(sin_sn_lista)}. Asígnalo en Catálogo → Modificar / Reubicar.")
+            else:
+                st.success("Todos los motores tienen S/N. ✅")
+        with c_cd2:
+            if sin_fla_lista:
+                st.warning(f"**Sin corriente nominal ({len(sin_fla_lista)}):** {', '.join(sin_fla_lista)}. No se calcula su factor de carga.")
+            else:
+                st.success("Todos los motores tienen corriente nominal. ✅")
+
+        df_nombres = obtener_nombres_historial()
+        if not df_nombres.empty:
+            sns_cat_up = {s.upper() for s in pos_por_sn.keys()}
+            sin_ligar = df_nombres[~df_nombres["nombre"].astype(str).str.upper().isin(sns_cat_up)]
+            if not sin_ligar.empty:
+                with st.expander(f"Historial ligado a un nombre y no a un S/N: {sin_ligar['nombre'].nunique()} nombre(s)", expanded=False):
+                    resumen_sl = sin_ligar.groupby("nombre")["n"].sum().reset_index().rename(columns={"nombre": "Nombre", "n": "Registros"})
+                    st.dataframe(resumen_sl.sort_values("Registros", ascending=False), use_container_width=True, hide_index=True)
+                    st.caption("Son registros antiguos capturados con el nombre de la posición. Se pueden ligar a un motor en Catálogo → Ligar Historial Antiguo.")
 
 
 # =========================================================
@@ -1989,7 +2402,7 @@ elif opcion == "Catálogo de Equipos":
 
         # --- Trayectoria / hoja de vida de cualquier motor (incluye dados de baja) ---
         st.markdown("---")
-        st.subheader("📜 Trayectoria de un motor (por S/N)")
+        st.subheader("📜 Trayectoria y hoja de vida de un motor (por S/N)")
         if df_rep_todos.empty:
             st.info("No hay motores en el catálogo.")
         else:
@@ -2002,6 +2415,33 @@ elif opcion == "Catálogo de Equipos":
                 st.caption(f"Registros de historial ligados a este S/N (inspecciones, eventos, termografías y aislamiento): **{n_reg}**")
             except Exception:
                 pass
+
+            # --- Hoja de vida en PDF ---
+            if not sn_tray:
+                st.warning("Este motor no tiene S/N: asígnaselo en «Modificar / Reubicar Activo» para llevar su historial y generar su hoja de vida.")
+            else:
+                col_hv1, col_hv2 = st.columns(2)
+                clave_pdf = f"pdf_hv_{sn_tray}"
+                if col_hv1.button("📄 Generar hoja de vida (PDF)", key=f"btn_hv_{sn_tray}", use_container_width=True):
+                    try:
+                        motor_hv = df_rep_todos[df_rep_todos["no_serie"] == sn_tray].iloc[0]
+                        st.session_state[clave_pdf] = generar_pdf_hoja_vida(
+                            motor_hv,
+                            filtrar_por_sn(df_mov_all, "no_serie", sn_tray),
+                            filtrar_por_sn(obtener_eventos(), "equipo", sn_tray),
+                            filtrar_por_sn(obtener_datos(), "equipo", sn_tray),
+                            filtrar_por_sn(obtener_pruebas_aislamiento(), "equipo", sn_tray),
+                            filtrar_por_sn(obtener_termografias(), "equipo_id", sn_tray),
+                        ).getvalue()
+                    except Exception as e:
+                        st.error(f"❌ No se pudo generar la hoja de vida: {e}")
+                if st.session_state.get(clave_pdf):
+                    nombre_seguro = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in sn_tray)
+                    col_hv2.download_button(
+                        "⬇️ Descargar hoja de vida", data=st.session_state[clave_pdf],
+                        file_name=f"hoja_vida_{nombre_seguro}_{ahora().strftime('%Y%m%d')}.pdf",
+                        mime="application/pdf", use_container_width=True
+                    )
             if df_mov_sn.empty:
                 st.info("Este motor aún no tiene movimientos registrados (posición única desde el alta).")
             else:
@@ -2470,7 +2910,8 @@ elif opcion == "Registro de Eventos":
     ])
 
     with tab_nuevo:
-        st.caption("El semáforo del dashboard se calcula con los eventos abiertos: no necesitas cambiar el estatus del equipo a mano.")
+        st.caption("El semáforo del dashboard se calcula con los eventos abiertos: no necesitas cambiar el estatus del equipo a mano. "
+                   f"Para un bloqueo por mantenimiento programado usa el tipo «{TIPO_BLOQUEO}»: se muestra como 🔒 Bloqueado y no cuenta como alerta.")
         with st.form(form_key("form_evento"), clear_on_submit=False):
             col1, col2 = st.columns(2)
 
@@ -2578,12 +3019,43 @@ elif opcion == "Registro de Eventos":
                     with c3:
                         st.markdown(f"**👤 Reportado por:**\n{_s(row.get('reportado_por')) or 'N/A'}")
 
+                    dur_ev = duracion_evento(row["fecha_hora"], row.get("fecha_cierre"))
+                    if dur_ev is not None:
+                        st.markdown(f"**⏱️ Cierre:** {pd.to_datetime(row['fecha_cierre']).strftime('%d/%m/%Y %H:%M')} · **Duración:** {formatear_duracion(dur_ev)}")
+                    elif estatus != "Resuelto":
+                        dias_ab = (ahora() - pd.to_datetime(row["fecha_hora"]).to_pydatetime()).days
+                        st.markdown(f"**⏳ Abierto desde hace:** {max(dias_ab, 0)} día(s)")
+
                     st.markdown("---")
                     st.markdown("**📝 Descripción / Causa Raíz:**")
                     st.info(_s(row["descripcion"]) or "Sin descripción.")
 
                     st.markdown("**🛠️ Acciones Tomadas e Historial de Cierre:**")
                     st.success(_s(row["accion_tomada"]) or "Sin acciones registradas aún.")
+
+            # --- Tiempo fuera de servicio / bloqueado por motor (solo eventos cerrados con hora de cierre) ---
+            with st.expander("⏱️ Tiempo fuera por motor (eventos cerrados, según el filtro actual)"):
+                df_dur = df_evt_filtered.copy()
+                df_dur["_dur"] = df_dur.apply(lambda r: duracion_evento(r["fecha_hora"], r.get("fecha_cierre")), axis=1)
+                df_dur = df_dur[df_dur["_dur"].notna()]
+                if df_dur.empty:
+                    st.caption("Aún no hay eventos cerrados con hora de cierre en este filtro. "
+                               "Los cierres anteriores a esta versión solo guardaban la fecha.")
+                else:
+                    df_dur["horas"] = pd.to_timedelta(df_dur["_dur"]).dt.total_seconds() / 3600.0
+                    df_dur["tipo_grupo"] = np.where(df_dur["tipo_evento"] == TIPO_BLOQUEO, "Bloqueo programado", "Falla / otros")
+                    resumen_dur = (
+                        df_dur.groupby(["equipo", "tipo_grupo"])
+                        .agg(eventos=("id", "count"), horas=("horas", "sum"))
+                        .reset_index()
+                    )
+                    resumen_dur["Posición actual"] = resumen_dur["equipo"].astype(str).str.strip().map(map_serie_a_pos).fillna("")
+                    resumen_dur["horas"] = resumen_dur["horas"].round(1)
+                    st.dataframe(
+                        resumen_dur.rename(columns={"equipo": "S/N", "tipo_grupo": "Tipo", "eventos": "Eventos", "horas": "Horas"})
+                        [["S/N", "Posición actual", "Tipo", "Eventos", "Horas"]],
+                        use_container_width=True
+                    )
 
             st.divider()
             csv_ev = df_evt_filtered.to_csv(index=False).encode("utf-8")
@@ -2623,7 +3095,9 @@ elif opcion == "Registro de Eventos":
                             st.caption(f"**Causa inicial:** {evt_registro['tipo_evento']}")
 
                             nuevo_estatus = st.selectbox("Nuevo Estatus", ["Resuelto", "En Revisión"])
-                            fecha_cierre = st.date_input("Fecha de Reconexión/Cierre", value=hoy())
+                            col_fc1, col_fc2 = st.columns(2)
+                            fecha_cierre = col_fc1.date_input("Fecha de Reconexión/Cierre", value=hoy())
+                            hora_cierre = col_fc2.time_input("Hora de Reconexión/Cierre", value=ahora().time())
                             accion_reconexion = st.text_area("Detalle de la Reconexión / Solución", placeholder="Ej. Se corrigió la falla de aislamiento...")
                             regresar_operativo = st.checkbox(
                                 "Al resolver, regresar el equipo a «Operativo» (solo si estaba Fuera de Servicio / En Mantenimiento y no tiene otros eventos abiertos)",
@@ -2638,15 +3112,19 @@ elif opcion == "Registro de Eventos":
                                 st.rerun()
 
                             if btn_reconectar:
+                                fh_cierre = datetime.combine(fecha_cierre, hora_cierre)
                                 if not accion_reconexion.strip():
                                     st.warning("⚠️ Debes ingresar el detalle de la acción realizada.")
+                                elif nuevo_estatus == "Resuelto" and fh_cierre < pd.to_datetime(evt_registro["fecha_hora"]).to_pydatetime():
+                                    st.error("La fecha y hora de cierre no pueden ser anteriores al inicio del evento "
+                                             f"({pd.to_datetime(evt_registro['fecha_hora']).strftime('%d/%m/%Y %H:%M')}).")
                                 else:
                                     usuario_actual = st.session_state.get("usuario_actual", "Sistema")
                                     accion_previa = _s(evt_registro["accion_tomada"]).strip()
-                                    registro_cierre = f"[{fecha_cierre.strftime('%d/%m/%Y')} - {usuario_actual}]: {accion_reconexion.strip()}"
+                                    registro_cierre = f"[{fh_cierre.strftime('%d/%m/%Y %H:%M')} - {usuario_actual}]: {accion_reconexion.strip()}"
                                     accion_final = f"{accion_previa}\n\n{registro_cierre}".strip()
 
-                                    q_close_evt = text("UPDATE registro_eventos SET estatus = :est, accion_tomada = :acc WHERE id = :id;")
+                                    q_close_evt = text("UPDATE registro_eventos SET estatus = :est, accion_tomada = :acc, fecha_cierre = :fc WHERE id = :id;")
                                     q_regresar = text("""
                                         UPDATE catalogo_equipos SET estatus = 'Operativo'
                                         WHERE TRIM(no_serie) = TRIM(:eq)
@@ -2659,7 +3137,10 @@ elif opcion == "Registro de Eventos":
                                     """)
                                     try:
                                         with engine.begin() as conn:
-                                            conn.execute(q_close_evt, {"est": nuevo_estatus, "acc": accion_final, "id": int(id_evt_sel)})
+                                            conn.execute(q_close_evt, {
+                                                "est": nuevo_estatus, "acc": accion_final, "id": int(id_evt_sel),
+                                                "fc": fh_cierre if nuevo_estatus == "Resuelto" else None
+                                            })
                                             if nuevo_estatus == "Resuelto" and regresar_operativo:
                                                 conn.execute(q_regresar, {"eq": str(evt_registro["equipo"]).strip(), "id": int(id_evt_sel)})
                                         limpiar_cache()
@@ -2710,7 +3191,8 @@ elif opcion == "Registro de Eventos":
                             q_upd_evt = text("""
                                 UPDATE registro_eventos
                                 SET fecha_hora = :fh, equipo = :eq, tipo_evento = :te, severidad = :sev,
-                                    descripcion = :desc, accion_tomada = :acc, estatus = :est
+                                    descripcion = :desc, accion_tomada = :acc, estatus = :est,
+                                    fecha_cierre = CASE WHEN :est = 'Resuelto' THEN fecha_cierre ELSE NULL END
                                 WHERE id = :id;
                             """)
                             try:
@@ -2910,6 +3392,7 @@ elif opcion == "Pruebas de Aislamiento":
                                 "dar": dar_val, "pi": pi_val, "diag": diag_est, "obs": obs_prueba,
                                 "rep": st.session_state.get("usuario_actual", "Sistema")
                             })
+                        limpiar_cache()
                         reset_form("form_prueba_aislamiento")
                         pi_txt = f", PI = {pi_val}" if pi_val is not None else ", PI no calculado (falta lectura a 10 min)"
                         flash(f"✅ Prueba guardada para S/N **{no_serie_p}** (R40 = {r_40c:.1f} MΩ{pi_txt} → {diag_est}).",
