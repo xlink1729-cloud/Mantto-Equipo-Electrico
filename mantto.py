@@ -740,7 +740,13 @@ def clasificar_equipo(row, ids_criticos: set, ids_con_evento: set, ids_bloqueo: 
     serial = _s(row.get("no_serie")).strip()
     codigo = _s(row.get("codigo_equipo")).strip()
 
-    if "fuera" in est_cat or "baja" in est_cat or "paro" in est_cat:
+    if "baja" in est_cat:
+        return "fuera"
+    # Bloqueo programado vigente (sin una falla abierta): se muestra como bloqueado aunque el catálogo
+    # diga "Fuera de servicio" o "Standby", para no confundirlo con un equipo dañado
+    if serial and serial in ids_bloqueo and serial not in ids_con_evento:
+        return "bloqueo"
+    if "fuera" in est_cat or "paro" in est_cat:
         return "fuera"
     if "standby" in est_cat or "reserva" in est_cat:
         return "standby"
