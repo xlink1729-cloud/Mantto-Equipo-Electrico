@@ -3192,7 +3192,7 @@ elif opcion == "Registro de Eventos":
                                 UPDATE registro_eventos
                                 SET fecha_hora = :fh, equipo = :eq, tipo_evento = :te, severidad = :sev,
                                     descripcion = :desc, accion_tomada = :acc, estatus = :est,
-                                    fecha_cierre = CASE WHEN :est = 'Resuelto' THEN fecha_cierre ELSE NULL END
+                                    fecha_cierre = CASE WHEN CAST(:est AS VARCHAR) = 'Resuelto' THEN fecha_cierre ELSE NULL END
                                 WHERE id = :id;
                             """)
                             try:
