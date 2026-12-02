@@ -1343,6 +1343,8 @@ if opcion == "Dashboard & KPIs":
         .eq-border-warning { border-left-color: #eab308 !important; }
         .eq-border-danger { border-left-color: #ef4444 !important; }
         .eq-border-standby { border-left-color: #0284c7 !important; }
+        .eq-border-bloqueo { border-left-color: #7c3aed !important; background: rgba(124, 58, 237, 0.07) !important; }
+        .status-bloqueo { background-color: #ede9fe; color: #6d28d9; }
         </style>
     """, unsafe_allow_html=True)
 
@@ -1429,7 +1431,7 @@ if opcion == "Dashboard & KPIs":
         salud_clase, salud_txt = "status-danger", "🔴 Crítico"
 
     st.markdown("<br>", unsafe_allow_html=True)
-    kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
+    kpi1, kpi2, kpi3, kpi4, kpi5, kpi6 = st.columns(6)
     with kpi1:
         st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Salud Global</div><div class='kpi-value'>{salud_global}%</div><span class='kpi-status {salud_clase}'>{salud_txt}</span></div>", unsafe_allow_html=True)
     with kpi2:
@@ -1440,6 +1442,9 @@ if opcion == "Dashboard & KPIs":
         st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Fuera de Servicio</div><div class='kpi-value' style='color:#ef4444;'>{equipos_fuera}</div><span class='kpi-status status-danger'>🔴 Inactivos</span></div>", unsafe_allow_html=True)
     with kpi5:
         st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Alertas Activas</div><div class='kpi-value' style='color:#eab308;'>{total_alertas_activas}</div><span class='kpi-status status-warning'>⚠️ {alertas_criticas} crítica(s)</span></div>", unsafe_allow_html=True)
+
+    with kpi6:
+        st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Bloqueados</div><div class='kpi-value' style='color:#7c3aed;'>{conteo['bloqueo']}</div><span class='kpi-status status-bloqueo'>🔒 Mantto. programado</span></div>", unsafe_allow_html=True)
 
     if conteo["bloqueo"]:
         pos_bloq = [
@@ -1468,7 +1473,7 @@ if opcion == "Dashboard & KPIs":
                 "standby": ("eq-border-standby", "⏸️ Standby"),
                 "critico": ("eq-border-danger", "🚨 Alerta crítica (evento abierto)"),
                 "alerta": ("eq-border-warning", "⚠️ Evento abierto"),
-                "bloqueo": ("eq-border-standby", "🔒 Bloqueado (mantenimiento programado)"),
+                "bloqueo": ("eq-border-bloqueo", "🔒 Bloqueado (mantenimiento programado)"),
                 "mantenimiento": ("eq-border-warning", "🛠️ En Mantenimiento"),
                 "ok": ("eq-border-ok", None),
             }
@@ -1494,7 +1499,7 @@ if opcion == "Dashboard & KPIs":
                                     <span style='font-size: 0.85rem; color: #475569;'>{esc_html(_s(row.get('marca_modelo')) or 'N/A')} | {_f(row.get('potencia_hp')):g} HP</span><br>
                                     <div style='margin-top: 8px;'>
                                         <span class='kpi-status' style='background: #f1f5f9; color: #334155;'>FLA: {_f(row.get('corriente_nom')):g} A</span>
-                                        <span style='float: right; font-size:0.8rem; font-weight:bold;'>{esc_html(badge_txt)}</span>
+                                        <span style='float: right; font-size:0.8rem; font-weight:bold;{' color:#6d28d9;' if cat == 'bloqueo' else ''}'>{esc_html(badge_txt)}</span>
                                     </div>
                                 </div>
                             """, unsafe_allow_html=True)
