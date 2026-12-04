@@ -1136,6 +1136,22 @@ def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, c
     return fig
 
 
+def figura_fases(df, columnas, titulo, ytitulo, limites=()):
+    """Una línea por fase (columnas = {campo: nombre}) a lo largo del tiempo; fecha en `_f`."""
+    fig = go.Figure()
+    for col, nombre in columnas.items():
+        if col in df.columns:
+            d = df.dropna(subset=[col])
+            if not d.empty:
+                fig.add_trace(go.Scatter(x=d["_f"], y=d[col], mode="lines+markers", name=nombre))
+    for val, color, texto in limites:
+        if val is not None and pd.notnull(val) and float(val) > 0:
+            fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
+    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=340,
+                      margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.15))
+    return fig
+
+
 def variacion_ultima_lectura(serie):
     """(último valor, cambio contra la lectura anterior) de una serie ordenada; None si no hay datos."""
     v = pd.to_numeric(serie, errors="coerce").dropna()
@@ -1732,6 +1748,20 @@ if opcion == "Dashboard & KPIs":
                             d_el, "desbalance_i", "Desbalance de corriente", "%",
                             [(UMBRALES["desb_i_adv"], "#eab308", "Adv. 5%"), (UMBRALES["desb_i_crit"], "#ef4444", "Crítico 10%")]),
                             use_container_width=True)
+                        c_fa1, c_fa2 = st.columns(2)
+                        with c_fa1:
+                            st.plotly_chart(figura_fases(
+                                d_el, {"i_a": "Fase A", "i_b": "Fase B", "i_c": "Fase C"},
+                                "Corriente por fase", "A", [(fla_t, "#ef4444", f"FLA {fla_t:g} A")]),
+                                use_container_width=True)
+                        with c_fa2:
+                            st.plotly_chart(figura_fases(
+                                d_el, {"v_ab": "A-B", "v_bc": "B-C", "v_ca": "C-A"},
+                                "Voltaje entre fases (línea-línea)", "V"), use_container_width=True)
+                        if d_el[["v_an", "v_bn", "v_cn"]].notna().any().any():
+                            st.plotly_chart(figura_fases(
+                                d_el, {"v_an": "A-N", "v_bn": "B-N", "v_cn": "C-N"},
+                                "Voltaje fase-neutro", "V"), use_container_width=True)
                         st.plotly_chart(figura_tendencia(
                             d_el, "v_n_tierra", "Voltaje neutro-tierra", "V",
                             [(UMBRALES["v_nt_adv"], "#eab308", "Adv."), (UMBRALES["v_nt_crit"], "#ef4444", "Crítico")]),
