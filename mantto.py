@@ -1118,6 +1118,24 @@ def recortar_por_fecha(df, col_fecha, desde):
     return d.sort_values("_f")
 
 
+def ajustar_eje_fecha(fig, df):
+    """Eje X limpio: solo fechas (dd/mm/aaaa), sin horas ni fracciones de segundo.
+    Con pocas fechas muestra una marca por cada una; con una sola lectura deja espacio a los lados."""
+    fechas = sorted(pd.to_datetime(df["_f"]).dt.normalize().unique()) if not df.empty else []
+    cfg = dict(type="date", tickformat="%d/%m/%Y", tickangle=0, showgrid=False)
+    if fechas:
+        if len(fechas) <= 8:
+            cfg["tickvals"] = fechas
+        if len(fechas) == 1:
+            cfg["range"] = [fechas[0] - pd.Timedelta(days=3), fechas[0] + pd.Timedelta(days=3)]
+    fig.update_xaxes(**cfg)
+    fig.update_layout(
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(l=10, r=10, t=70, b=30), hovermode="x unified",
+    )
+    return fig
+
+
 def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, col_serie=None):
     """Línea de tendencia (fecha en `_f`) con líneas horizontales de límite [(valor, color, texto), ...]."""
     d = df.dropna(subset=[col_y])
@@ -1131,9 +1149,8 @@ def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, c
     for val, color, texto in limites:
         if val is not None and pd.notnull(val):
             fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
-    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=320,
-                      margin=dict(l=10, r=10, t=50, b=10), showlegend=bool(col_serie))
-    return fig
+    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=320, showlegend=bool(col_serie))
+    return ajustar_eje_fecha(fig, d)
 
 
 def figura_fases(df, columnas, titulo, ytitulo, limites=()):
@@ -1144,12 +1161,23 @@ def figura_fases(df, columnas, titulo, ytitulo, limites=()):
             d = df.dropna(subset=[col])
             if not d.empty:
                 fig.add_trace(go.Scatter(x=d["_f"], y=d[col], mode="lines+markers", name=nombre))
-    for val, color, texto in limites:
-        if val is not None and pd.notnull(val) and float(val) > 0:
-            fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
-    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=340,
-                      margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=-0.15))
-    return fig
+    # Escala ajustada a los datos (no a los límites), para que las diferencias entre fases se aprecien
+    vals = pd.concat([pd.to_numeric(df[c], errors="coerce") for c in columnas if c in df.columns]).dropna() if len(df) else pd.Series(dtype=float)
+    if not vals.empty:
+        lo, hi = float(vals.min()), float(vals.max())
+        pad = max((hi - lo) * 0.25, abs(hi) * 0.01, 0.5)
+        fig.update_yaxes(range=[lo - pad, hi + pad])
+        fuera = []
+        for val, color, texto in limites:
+            if val is not None and pd.notnull(val) and float(val) > 0:
+                if lo - pad <= float(val) <= hi + pad:
+                    fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
+                else:
+                    fuera.append(texto)
+        if fuera:  # el límite existe pero está lejos: se indica en el título en lugar de aplastar la gráfica
+            titulo = f"{titulo}  ({'; '.join(fuera)}, fuera de escala)"
+    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=340)
+    return ajustar_eje_fecha(fig, df)
 
 
 def variacion_ultima_lectura(serie):
