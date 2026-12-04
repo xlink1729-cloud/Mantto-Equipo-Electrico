@@ -43,9 +43,6 @@ UMBRALES = {
     # Desbalance de corriente: criterio práctico de planta (no es límite NEMA)
     "desb_i_adv": 5.0,
     "desb_i_crit": 10.0,
-    # Voltaje neutro-tierra
-    "v_nt_adv": 2.0,
-    "v_nt_crit": 5.0,
     # Factor de carga: crítico = factor de servicio del motor (115% si no hay dato)
     "fc_adv": 100.0,
     "fc_crit_default": 115.0,
@@ -654,7 +651,7 @@ def limite_critico_fc(fs) -> float:
     return round(fs * 100.0, 2) if fs > 0 else UMBRALES["fc_crit_default"]
 
 
-def evaluar_estado_electrico(desb_v_ff, desb_v_fn, desb_i, v_n_tierra, factor_carga, fs=None):
+def evaluar_estado_electrico(desb_v_ff, desb_v_fn, desb_i, factor_carga, fs=None):
     """Devuelve (estado, motivos). Se usa al insertar y al editar una inspección."""
     criticos, advertencias = [], []
 
@@ -669,7 +666,6 @@ def evaluar_estado_electrico(desb_v_ff, desb_v_fn, desb_i, v_n_tierra, factor_ca
     revisar(desb_v_ff, UMBRALES["desb_v_adv"], UMBRALES["desb_v_crit"], "Desbalance V (F-F)", "%")
     revisar(desb_v_fn, UMBRALES["desb_v_adv"], UMBRALES["desb_v_crit"], "Desbalance V (F-N)", "%")
     revisar(desb_i, UMBRALES["desb_i_adv"], UMBRALES["desb_i_crit"], "Desbalance I", "%")
-    revisar(v_n_tierra, UMBRALES["v_nt_adv"], UMBRALES["v_nt_crit"], "V Neutro-Tierra", " V")
     revisar(factor_carga, UMBRALES["fc_adv"], limite_critico_fc(fs), "Factor de carga", "%")
 
     if criticos:
@@ -1301,9 +1297,9 @@ def generar_pdf_hoja_vida(motor, df_mov, df_ev, df_insp, df_aisla, df_termo):
     else:
         recientes = df_insp.sort_values(["fecha", "id"], ascending=False).head(15)
         filas = [[P(fch(r["fecha"])), P(num(r.get("i_promedio"), 1)), P(num(r.get("desbalance_i"), 2, " %")),
-                  P(num(r.get("factor_carga"), 1, " %")), P(num(r.get("v_n_tierra"), 2)), P(r.get("estado")),
+                  P(num(r.get("factor_carga"), 1, " %")), P(r.get("estado")),
                   P(corto(r.get("observaciones"), 80))] for _, r in recientes.iterrows()]
-        story.append(tabla(["Fecha", "I prom (A)", "Desb. I", "F. carga", "V N-T (V)", "Estado", "Observaciones"], filas, [60, 55, 55, 55, 55, 60, 212]))
+        story.append(tabla(["Fecha", "I prom (A)", "Desb. I", "F. carga", "Estado", "Observaciones"], filas, [60, 60, 60, 60, 65, 247]))
         story.append(Paragraph(f"Total de inspecciones ligadas a este S/N: {len(df_insp)}", note_style))
 
     # --- 5. Aislamiento ---
@@ -1396,7 +1392,6 @@ def formatear_df_porcentajes(df):
         "desbalance_i": "Desbal. I (%)",
         "factor_carga": "Factor Carga (%)",
         "potencia_kw": "Potencia Est. (kW)",
-        "v_n_tierra": "V Neutro-Tierra (V)"
     })
     return df_fmt
 
@@ -1790,10 +1785,6 @@ if opcion == "Dashboard & KPIs":
                             st.plotly_chart(figura_fases(
                                 d_el, {"v_an": "A-N", "v_bn": "B-N", "v_cn": "C-N"},
                                 "Voltaje fase-neutro", "V"), use_container_width=True)
-                        st.plotly_chart(figura_tendencia(
-                            d_el, "v_n_tierra", "Voltaje neutro-tierra", "V",
-                            [(UMBRALES["v_nt_adv"], "#eab308", "Adv."), (UMBRALES["v_nt_crit"], "#ef4444", "Crítico")]),
-                            use_container_width=True)
 
                     st.markdown("##### 🌡️ Termografía (hot spot por punto)")
                     if d_te.empty:
@@ -2909,12 +2900,11 @@ elif opcion == "Nueva Inspección Eléctrica":
         v_bc = vf_2.number_input("V_bc (V)", value=None, min_value=0.0)
         v_ca = vf_3.number_input("V_ca (V)", value=None, min_value=0.0)
 
-        st.markdown("#### 📐 Voltajes Fase - Neutro ($V_{FN}$) y Puesta a Tierra")
-        vn_1, vn_2, vn_3, vn_4 = st.columns(4)
+        st.markdown("#### 📐 Voltajes Fase - Neutro ($V_{FN}$)")
+        vn_1, vn_2, vn_3 = st.columns(3)
         v_an = vn_1.number_input("V_an (V)", value=None, min_value=0.0)
         v_bn = vn_2.number_input("V_bn (V)", value=None, min_value=0.0)
         v_cn = vn_3.number_input("V_cn (V)", value=None, min_value=0.0)
-        v_n_tierra = vn_4.number_input("V Neutro-Tierra (V)", value=None, min_value=0.0)
 
         st.markdown("#### 🔌 Consumos de Corriente por Fase")
         i_col1, i_col2, i_col3 = st.columns(3)
@@ -2934,7 +2924,7 @@ elif opcion == "Nueva Inspección Eléctrica":
             st.rerun()
 
         if enviado:
-            lecturas = [v_ab, v_bc, v_ca, v_an, v_bn, v_cn, v_n_tierra, i_a, i_b, i_c]
+            lecturas = [v_ab, v_bc, v_ca, v_an, v_bn, v_cn, i_a, i_b, i_c]
             if not no_serie_sel:
                 st.error("Selecciona o captura el número de serie del equipo.")
             elif any(x is None for x in lecturas):
@@ -2973,13 +2963,13 @@ elif opcion == "Nueva Inspección Eléctrica":
                     i_prom = (i_a + i_b + i_c) / 3.0
                     factor_carga_calc = round((i_prom / fla) * 100, 2) if fla else None
 
-                    estado_eval, motivos = evaluar_estado_electrico(desb_v_ff, desb_v_fn, desb_i, v_n_tierra, factor_carga_calc, fs)
+                    estado_eval, motivos = evaluar_estado_electrico(desb_v_ff, desb_v_fn, desb_i, factor_carga_calc, fs)
 
                     insert_query = text("""
                     INSERT INTO inspecciones_bombas
-                    (fecha, equipo, tipo, v_ab, v_bc, v_ca, desbalance_v_ff, v_an, v_bn, v_cn, desbalance_v_fn, i_a, i_b, i_c, desbalance_i, v_n_tierra, factor_carga, estado, tecnico, observaciones)
+                    (fecha, equipo, tipo, v_ab, v_bc, v_ca, desbalance_v_ff, v_an, v_bn, v_cn, desbalance_v_fn, i_a, i_b, i_c, desbalance_i, factor_carga, estado, tecnico, observaciones)
                     VALUES
-                    (:fecha, :equipo, :tipo, :v_ab, :v_bc, :v_ca, :desbalance_v_ff, :v_an, :v_bn, :v_cn, :desbalance_v_fn, :i_a, :i_b, :i_c, :desbalance_i, :v_n_tierra, :factor_carga, :estado, :tecnico, :observaciones);
+                    (:fecha, :equipo, :tipo, :v_ab, :v_bc, :v_ca, :desbalance_v_ff, :v_an, :v_bn, :v_cn, :desbalance_v_fn, :i_a, :i_b, :i_c, :desbalance_i, :factor_carga, :estado, :tecnico, :observaciones);
                     """)
                     try:
                         with engine.begin() as conn:
@@ -2988,7 +2978,7 @@ elif opcion == "Nueva Inspección Eléctrica":
                                 "v_ab": v_ab, "v_bc": v_bc, "v_ca": v_ca, "desbalance_v_ff": desb_v_ff,
                                 "v_an": v_an, "v_bn": v_bn, "v_cn": v_cn, "desbalance_v_fn": desb_v_fn,
                                 "i_a": i_a, "i_b": i_b, "i_c": i_c, "desbalance_i": desb_i,
-                                "v_n_tierra": v_n_tierra, "factor_carga": factor_carga_calc,
+                                "factor_carga": factor_carga_calc,
                                 "estado": estado_eval, "tecnico": tecnico, "observaciones": observaciones
                             })
                         limpiar_cache()
@@ -3466,11 +3456,10 @@ elif opcion == "Historial de Mediciones":
                     edit_v_ab = e1.number_input("V_ab", value=_f(registro["v_ab"]))
                     edit_v_bc = e2.number_input("V_bc", value=_f(registro["v_bc"]))
                     edit_v_ca = e3.number_input("V_ca", value=_f(registro["v_ca"]))
-                    e4, e5, e6, e7 = st.columns(4)
+                    e4, e5, e6 = st.columns(3)
                     edit_v_an = e4.number_input("V_an", value=_f(registro["v_an"]))
                     edit_v_bn = e5.number_input("V_bn", value=_f(registro["v_bn"]))
                     edit_v_cn = e6.number_input("V_cn", value=_f(registro["v_cn"]))
-                    edit_v_nt = e7.number_input("V N-T", value=_f(registro["v_n_tierra"]))
                     e8, e9, e10 = st.columns(3)
                     edit_i_a = e8.number_input("I_a", value=_f(registro["i_a"]))
                     edit_i_b = e9.number_input("I_b", value=_f(registro["i_b"]))
@@ -3489,14 +3478,13 @@ elif opcion == "Historial de Mediciones":
                             new_desb_i = calcular_desbalance(edit_i_a, edit_i_b, edit_i_c)
                             i_prom_e = (edit_i_a + edit_i_b + edit_i_c) / 3.0
                             new_fc = round((i_prom_e / fla) * 100, 2) if fla else None
-                            new_estado, _motivos = evaluar_estado_electrico(new_desb_v_ff, new_desb_v_fn, new_desb_i, edit_v_nt, new_fc, fs)
+                            new_estado, _motivos = evaluar_estado_electrico(new_desb_v_ff, new_desb_v_fn, new_desb_i, new_fc, fs)
 
                             update_query = text("""
                             UPDATE inspecciones_bombas SET
                                 fecha = :fecha, equipo = :equipo,
                                 v_ab = :v_ab, v_bc = :v_bc, v_ca = :v_ca, desbalance_v_ff = :desb_vff,
                                 v_an = :v_an, v_bn = :v_bn, v_cn = :v_cn, desbalance_v_fn = :desb_vfn,
-                                v_n_tierra = :vnt,
                                 i_a = :i_a, i_b = :i_b, i_c = :i_c, desbalance_i = :desb_i,
                                 factor_carga = :fc, estado = :estado, observaciones = :obs
                             WHERE id = :id;
@@ -3507,7 +3495,6 @@ elif opcion == "Historial de Mediciones":
                                         "fecha": edit_fecha, "equipo": edit_equipo,
                                         "v_ab": edit_v_ab, "v_bc": edit_v_bc, "v_ca": edit_v_ca, "desb_vff": new_desb_v_ff,
                                         "v_an": edit_v_an, "v_bn": edit_v_bn, "v_cn": edit_v_cn, "desb_vfn": new_desb_v_fn,
-                                        "vnt": edit_v_nt,
                                         "i_a": edit_i_a, "i_b": edit_i_b, "i_c": edit_i_c, "desb_i": new_desb_i,
                                         "fc": new_fc, "estado": new_estado, "obs": edit_obs, "id": id_seleccionado
                                     })
