@@ -1100,6 +1100,83 @@ def filtrar_por_sn(df, col, sn):
     return df[df[col].astype(str).str.strip() == str(sn).strip()].copy()
 
 
+def ranking_reincidentes(df_ev, desde, incluir_bloqueos=False, sns=None):
+    """Motores (S/N) con más eventos desde `desde`. Por defecto no cuenta los bloqueos programados (no son fallas)."""
+    if df_ev is None or df_ev.empty:
+        return pd.DataFrame()
+    d = df_ev.copy()
+    d["_f"] = pd.to_datetime(d["fecha_hora"], errors="coerce")
+    d = d.dropna(subset=["_f"])
+    d["equipo"] = d["equipo"].astype(str).str.strip()
+    if desde is not None:
+        d = d[d["_f"] >= pd.Timestamp(desde)]
+    if not incluir_bloqueos:
+        d = d[d["tipo_evento"] != TIPO_BLOQUEO]
+    if sns is not None:
+        d = d[d["equipo"].isin(sns)]
+    if d.empty:
+        return pd.DataFrame()
+    res = d.groupby("equipo").agg(
+        eventos=("id", "count"),
+        abiertos=("estatus", lambda x: int(x.isin(["Abierto", "En Revisión"]).sum())),
+        tipo_mas_frecuente=("tipo_evento", lambda x: x.value_counts().index[0]),
+        ultimo=("_f", "max"),
+    ).reset_index()
+    return res.sort_values(["eventos", "ultimo"], ascending=[False, False]).reset_index(drop=True)
+
+
+def resumen_mensual(df_ev, df_insp, df_termo, df_aisla, anio, mes, mapa, sns=None):
+    """Cifras de un mes. `mapa` convierte nombre (S/N o posición) a S/N; `sns` limita a un conjunto de motores.
+    Las horas solo incluyen eventos que INICIARON en el mes y ya tienen hora de cierre."""
+    def en_mes(serie):
+        f = pd.to_datetime(serie, errors="coerce")
+        return (f.dt.year == anio) & (f.dt.month == mes)
+
+    def solo_motores(d, col):
+        if d is None or d.empty or col not in d.columns:
+            return pd.DataFrame()
+        d = d.copy()
+        d["_sn"] = d[col].astype(str).str.strip().str.upper().map(mapa)
+        if sns is not None:
+            d = d[d["_sn"].isin(sns)]
+        return d
+
+    res = {"nuevos": 0, "bloqueos": 0, "cerrados": 0, "horas_falla": 0.0, "horas_bloqueo": 0.0,
+           "insp": 0, "insp_criticas": 0, "termo": 0, "termo_criticas": 0, "aisla": 0, "aisla_criticas": 0,
+           "df_eventos": pd.DataFrame()}
+
+    ev = solo_motores(df_ev, "equipo")
+    if not ev.empty:
+        ini = ev[en_mes(ev["fecha_hora"])].copy()
+        es_bloq = ini["tipo_evento"] == TIPO_BLOQUEO
+        res["nuevos"] = int((~es_bloq).sum())
+        res["bloqueos"] = int(es_bloq.sum())
+        if "fecha_cierre" in ev.columns:
+            res["cerrados"] = int(en_mes(ev["fecha_cierre"]).sum())
+            durs = ini.apply(lambda r: duracion_evento(r["fecha_hora"], r.get("fecha_cierre")), axis=1)
+            horas = durs.apply(lambda t: t.total_seconds() / 3600.0 if t is not None else 0.0)
+            res["horas_falla"] = float(horas[~es_bloq].sum())
+            res["horas_bloqueo"] = float(horas[es_bloq].sum())
+        res["df_eventos"] = ini.sort_values("fecha_hora")
+
+    i = solo_motores(df_insp, "equipo")
+    if not i.empty:
+        i = i[en_mes(i["fecha"])]
+        res["insp"] = len(i)
+        res["insp_criticas"] = int((i["estado"].astype(str).str.upper().str.startswith("CR")).sum())
+    t = solo_motores(df_termo, "equipo_id")
+    if not t.empty:
+        t = t[en_mes(t["fecha_inspeccion"])]
+        res["termo"] = len(t)
+        res["termo_criticas"] = int((t["estado"].astype(str).str.upper().str.startswith("CR")).sum())
+    a = solo_motores(df_aisla, "equipo")
+    if not a.empty:
+        a = a[en_mes(a["fecha_hora"])]
+        res["aisla"] = len(a)
+        res["aisla_criticas"] = int((a["diagnostico"].astype(str).str.upper().str.startswith("CR")).sum())
+    return res
+
+
 def recortar_por_fecha(df, col_fecha, desde):
     """Filas con fecha >= desde (si desde es None, todas), ordenadas de la más antigua a la más reciente."""
     if df is None or df.empty or col_fecha not in df.columns:
@@ -1458,6 +1535,22 @@ if opcion == "Dashboard & KPIs":
         df_equipos = df_equipos_todos[~df_equipos_todos["estatus"].fillna("").str.lower().str.contains("baja")].copy()
 
     # ---------------------------------------------------------
+    # FILTRO POR ÁREA (afecta a todo el dashboard)
+    # ---------------------------------------------------------
+    area_sel = "Todas"
+    sns_area = None
+    if not df_equipos_todos.empty:
+        areas_disp = sorted(df_equipos_todos["ubicacion"].fillna("Sin Ubicación").astype(str).str.strip().replace("", "Sin Ubicación").unique())
+        area_sel = st.selectbox("📍 Área", ["Todas"] + areas_disp, key="dash_area")
+        if area_sel != "Todas":
+            ub_t = df_equipos_todos["ubicacion"].fillna("Sin Ubicación").astype(str).str.strip().replace("", "Sin Ubicación")
+            df_equipos = df_equipos[df_equipos["ubicacion"].fillna("Sin Ubicación").astype(str).str.strip().replace("", "Sin Ubicación") == area_sel].copy()
+            sns_area = set(df_equipos_todos[ub_t == area_sel]["no_serie"].astype(str).str.strip()) - {""}
+            if not df_ev_activos.empty:
+                df_ev_activos = df_ev_activos[df_ev_activos["equipo"].astype(str).str.strip().isin(sns_area)].copy()
+            st.caption(f"Mostrando solo el área **{area_sel}**: indicadores, semáforo, gráficas, tendencias, reincidencias y pendientes.")
+
+    # ---------------------------------------------------------
     # KPIS Y SEMÁFORO (el estado se DERIVA de los eventos abiertos)
     # ---------------------------------------------------------
     if df_ev_activos.empty:
@@ -1535,9 +1628,9 @@ if opcion == "Dashboard & KPIs":
 
     st.markdown("<br><br>", unsafe_allow_html=True)
 
-    tab_fleet, tab_radar, tab_scatter, tab_tend, tab_pend = st.tabs([
+    tab_fleet, tab_radar, tab_scatter, tab_tend, tab_reinc, tab_pend = st.tabs([
         "🎛️ Estado de Equipos (Semáforo)", "📐 Diagrama Fasorial", "📈 Factor de Carga vs. Salud",
-        "📉 Tendencia por Motor", "📌 Pendientes"
+        "📉 Tendencia por Motor", "🔁 Reincidencias y Resumen Mensual", "📌 Pendientes"
     ])
 
     # --- Semáforo por área ---
@@ -1593,6 +1686,9 @@ if opcion == "Dashboard & KPIs":
         df_rango = df_insp_all.copy()
         df_rango["fecha_dt"] = pd.to_datetime(df_rango["fecha"])
         df_rango = df_rango[(df_rango["fecha_dt"].dt.date >= fecha_inicio) & (df_rango["fecha_dt"].dt.date <= fecha_fin)]
+        if sns_area is not None:
+            _mapa_area = mapa_nombre_a_sn(df_equipos)
+            df_rango = df_rango[df_rango["equipo"].astype(str).str.strip().str.upper().map(_mapa_area).isin(sns_area)]
 
     def ultimo_por_equipo(df_in: pd.DataFrame) -> pd.DataFrame:
         """Última lectura de cada equipo (fila completa, no mezcla columnas de distintos días)."""
@@ -1721,6 +1817,8 @@ if opcion == "Dashboard & KPIs":
             st.info("No hay equipos registrados en el catálogo.")
         else:
             cat_t = df_equipos_todos[df_equipos_todos["no_serie"].astype(str).str.strip() != ""].copy()
+            if sns_area is not None:
+                cat_t = cat_t[cat_t["no_serie"].astype(str).str.strip().isin(sns_area)]
             if cat_t.empty:
                 st.info("Ningún motor tiene S/N asignado todavía.")
             else:
@@ -1836,6 +1934,96 @@ if opcion == "Dashboard & KPIs":
                                 [(UMBRALES["aisl_pi_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_pi_min"], "#eab308", "Mínimo")],
                                 rango=rangos["pi"]),
                                 use_container_width=True)
+
+    # --- Motores reincidentes y resumen del mes ---
+    with tab_reinc:
+        st.subheader("🔁 Motores reincidentes")
+        st.caption("Cuenta los eventos registrados por S/N. Solo refleja lo que se capturó en la app. "
+                   "Los bloqueos programados no se consideran fallas, salvo que marques la casilla.")
+        try:
+            df_ev_todos = obtener_eventos()
+        except Exception as e:
+            st.error(f"No se pudieron cargar los eventos: {e}")
+            df_ev_todos = pd.DataFrame()
+
+        pos_por_sn_r = {
+            _s(r["no_serie"]).strip(): _s(r["codigo_equipo"]).strip()
+            for _, r in df_equipos_todos.iterrows() if _s(r["no_serie"]).strip()
+        } if not df_equipos_todos.empty else {}
+
+        c_r1, c_r2 = st.columns([2, 2])
+        per_r = c_r1.selectbox("Periodo", ["Últimos 3 meses", "Últimos 6 meses", "Último año", "Todo el historial"], index=1, key="reinc_per")
+        incl_bl = c_r2.checkbox("Incluir bloqueos programados", value=False, key="reinc_bl")
+        dias_r = {"Últimos 3 meses": 90, "Últimos 6 meses": 180, "Último año": 365}.get(per_r)
+        desde_r = (pd.Timestamp(hoy()) - pd.Timedelta(days=dias_r)) if dias_r else None
+
+        rank = ranking_reincidentes(df_ev_todos, desde_r, incl_bl, sns_area)
+        if rank.empty:
+            st.info("No hay eventos en el periodo para este filtro.")
+        else:
+            rep_ = rank[rank["eventos"] >= 2]
+            m_r1, m_r2, m_r3 = st.columns(3)
+            m_r1.metric("Motores con eventos", len(rank))
+            m_r2.metric("Reincidentes (2 o más)", len(rep_))
+            m_r3.metric("Eventos en el periodo", int(rank["eventos"].sum()))
+
+            vista_r = pd.DataFrame({
+                "S/N": rank["equipo"],
+                "Posición actual": rank["equipo"].map(pos_por_sn_r).fillna(""),
+                "Eventos": rank["eventos"],
+                "Abiertos": rank["abiertos"],
+                "Tipo más frecuente": rank["tipo_mas_frecuente"],
+                "Último evento": rank["ultimo"].dt.strftime("%d/%m/%Y"),
+            })
+            top = rank.head(10).copy()
+            top["etiqueta"] = top["equipo"] + "<br>" + top["equipo"].map(pos_por_sn_r).fillna("")
+            fig_r = go.Figure(go.Bar(x=top["etiqueta"], y=top["eventos"], marker_color="#ef4444"))
+            fig_r.update_layout(title="Motores con más eventos (top 10)", yaxis_title="Eventos", height=320,
+                                margin=dict(l=10, r=10, t=50, b=10))
+            fig_r.update_yaxes(dtick=1)
+            st.plotly_chart(fig_r, use_container_width=True)
+            st.dataframe(vista_r, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("🗓️ Resumen del mes")
+        st.caption("Resumen de un mes con lo registrado en la app. Las horas fuera de servicio solo incluyen eventos que iniciaron "
+                   "ese mes y ya tienen hora de cierre.")
+        hoy_r = hoy()
+        meses_nombres = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+        opciones_mes = []
+        y_, m_ = hoy_r.year, hoy_r.month
+        for _ in range(24):
+            opciones_mes.append((y_, m_))
+            m_ -= 1
+            if m_ == 0:
+                y_, m_ = y_ - 1, 12
+        sel_mes = st.selectbox("Mes", opciones_mes, format_func=lambda ym: f"{meses_nombres[ym[1] - 1]} {ym[0]}", key="resumen_mes")
+
+        mapa_r = mapa_nombre_a_sn(df_equipos_todos)
+        res_m = resumen_mensual(df_ev_todos, df_insp_all, obtener_termografias(), obtener_pruebas_aislamiento(),
+                                sel_mes[0], sel_mes[1], mapa_r, sns_area)
+        g1, g2, g3, g4 = st.columns(4)
+        g1.metric("Eventos nuevos (fallas)", res_m["nuevos"])
+        g2.metric("🔒 Bloqueos programados", res_m["bloqueos"])
+        g3.metric("Eventos cerrados", res_m["cerrados"])
+        g4.metric("Horas fuera (cerrados)", f"{res_m['horas_falla'] + res_m['horas_bloqueo']:.1f}",
+                  delta=f"{res_m['horas_bloqueo']:.1f} h de bloqueo", delta_color="off")
+        h1, h2, h3 = st.columns(3)
+        h1.metric("Inspecciones eléctricas", res_m["insp"], delta=f"{res_m['insp_criticas']} críticas" if res_m["insp_criticas"] else None, delta_color="inverse")
+        h2.metric("Termografías", res_m["termo"], delta=f"{res_m['termo_criticas']} críticas" if res_m["termo_criticas"] else None, delta_color="inverse")
+        h3.metric("Pruebas de aislamiento", res_m["aisla"], delta=f"{res_m['aisla_criticas']} críticas" if res_m["aisla_criticas"] else None, delta_color="inverse")
+
+        df_ev_mes = res_m["df_eventos"]
+        if isinstance(df_ev_mes, pd.DataFrame) and not df_ev_mes.empty:
+            with st.expander(f"Eventos iniciados en el mes ({len(df_ev_mes)})", expanded=False):
+                st.dataframe(pd.DataFrame({
+                    "Fecha": pd.to_datetime(df_ev_mes["fecha_hora"]).dt.strftime("%d/%m/%Y %H:%M"),
+                    "S/N": df_ev_mes["equipo"].astype(str).str.strip(),
+                    "Posición actual": df_ev_mes["equipo"].astype(str).str.strip().map(pos_por_sn_r).fillna(""),
+                    "Tipo": df_ev_mes["tipo_evento"],
+                    "Severidad": df_ev_mes["severidad"],
+                    "Estatus": df_ev_mes["estatus"],
+                }), use_container_width=True, hide_index=True)
 
     with tab_pend:
         st.subheader("📌 Pendientes")
