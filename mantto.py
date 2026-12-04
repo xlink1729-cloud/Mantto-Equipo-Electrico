@@ -1097,6 +1097,20 @@ def obtener_nombres_historial():
         return pd.DataFrame(columns=["nombre", "tabla", "n"])
 
 
+def buscar_equipos(df, texto):
+    """Filtra el catálogo por texto (sin importar mayúsculas) en S/N, posición, ubicación, marca y modelo."""
+    if df is None or df.empty or not str(texto or "").strip():
+        return df
+    t = str(texto).strip().upper()
+    campos = [c for c in ("no_serie", "codigo_equipo", "ubicacion", "marca_modelo", "marca", "modelo") if c in df.columns]
+    if not campos:
+        return df
+    mask = pd.Series(False, index=df.index)
+    for c in campos:
+        mask |= df[c].fillna("").astype(str).str.upper().str.contains(t, regex=False)
+    return df[mask]
+
+
 def filtrar_por_sn(df, col, sn):
     """Filas de un DataFrame cuyo campo `col` coincide con el S/N (vacío si no hay datos o falta la columna)."""
     if df is None or df.empty or col not in df.columns:
@@ -2166,12 +2180,13 @@ if opcion == "Dashboard & KPIs":
 elif opcion == "Catálogo de Equipos":
     st.title("🏷️ Catálogo General de Activos e Instalación Eléctrica")
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "📋 Lista de Equipos Registrados",
         "➕ Registrar Nuevo Motor / Bomba",
         "🛠️ Modificar / Reubicar Activo",
         "🔄 Reemplazar Motor",
-        "🔗 Ligar Historial Antiguo"
+        "🔗 Ligar Historial Antiguo",
+        "✏️ Corregir S/N"
     ])
 
     with tab1:
@@ -2202,6 +2217,10 @@ elif opcion == "Catálogo de Equipos":
                 )
 
             df_eq["ubicacion"] = df_eq["ubicacion"].fillna("Sin Ubicación").astype(str).str.strip()
+            texto_busq = st.text_input("🔎 Buscar motor", placeholder="S/N, posición (ej. M-28), área o marca…", key="busq_catalogo")
+            df_eq = buscar_equipos(df_eq, texto_busq)
+            if texto_busq.strip():
+                st.caption(f"{len(df_eq)} motor(es) encontrado(s).")
             for ub in sorted(df_eq["ubicacion"].unique()):
                 df_grupo = df_eq[df_eq["ubicacion"] == ub]
                 with st.expander(f"📍 Área: {ub} ({len(df_grupo)} activos registrados)", expanded=True):
@@ -3084,6 +3103,83 @@ elif opcion == "Catálogo de Equipos":
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"❌ Error al ligar el historial: {e}")
+
+
+    with tab6:
+        st.subheader("✏️ Corregir el número de serie de un motor")
+        st.caption(
+            "Para cuando un S/N se capturó mal. Cambia el S/N en el catálogo y en TODO su historial "
+            "(inspecciones, eventos, termografías, aislamiento y movimientos) para que el motor no pierda nada."
+        )
+        if not es_admin():
+            st.info("Solo un administrador puede corregir un número de serie.")
+        else:
+            df_c6 = obtener_equipos()
+            df_c6 = df_c6[df_c6["no_serie"].astype(str).str.strip() != ""] if not df_c6.empty else df_c6
+            if df_c6.empty:
+                st.info("No hay motores con S/N en el catálogo.")
+            else:
+                txt6 = st.text_input("🔎 Buscar motor a corregir", placeholder="S/N, posición o marca…", key="busq_corr_sn")
+                enc6 = buscar_equipos(df_c6, txt6)
+                if enc6.empty:
+                    st.warning("No se encontró ningún motor con ese texto.")
+                else:
+                    opc6 = {
+                        f"{_s(r['no_serie']).strip()}  |  {_s(r['codigo_equipo']).strip()}  |  {_s(r.get('marca_modelo')) or 'N/A'}": (_s(r["no_serie"]).strip(), _s(r["codigo_equipo"]).strip())
+                        for _, r in enc6.iterrows()
+                    }
+                    sel6 = st.selectbox("Motor", list(opc6.keys()), key="corr_sn_motor")
+                    sn_old, cod6 = opc6[sel6]
+                    sn_new = st.text_input("S/N correcto", key=f"corr_sn_nuevo_{sn_old}").strip()
+
+                    TABLAS_SN = [
+                        ("Inspecciones eléctricas", "inspecciones_bombas", "equipo"),
+                        ("Eventos", "registro_eventos", "equipo"),
+                        ("Termografías", "inspecciones_termograficas", "equipo_id"),
+                        ("Pruebas de aislamiento", "pruebas_aislamiento", "equipo"),
+                        ("Movimientos", "movimientos_equipo", "no_serie"),
+                    ]
+                    try:
+                        with engine.connect() as conn:
+                            cuentas6 = {
+                                etq: int(conn.execute(text(f"SELECT COUNT(*) FROM {tb} WHERE TRIM({col}) = :s"), {"s": sn_old}).scalar() or 0)
+                                for etq, tb, col in TABLAS_SN
+                            }
+                    except Exception as e:
+                        cuentas6 = {}
+                        st.error(f"No se pudo consultar el historial del motor: {e}")
+
+                    if cuentas6:
+                        st.markdown(f"Registros ligados a **{sn_old}** que se moverán al nuevo S/N:")
+                        st.dataframe(pd.DataFrame({"Tabla": list(cuentas6.keys()), "Registros": list(cuentas6.values())}),
+                                     use_container_width=True, hide_index=True)
+
+                    existentes6 = {_s(x).strip().upper() for x in df_c6["no_serie"].tolist()}
+                    error6 = None
+                    if not sn_new:
+                        error6 = "Escribe el S/N correcto."
+                    elif sn_new.upper() == sn_old.upper() and sn_new == sn_old:
+                        error6 = "El S/N nuevo es igual al actual."
+                    elif sn_new.upper() != sn_old.upper() and sn_new.upper() in existentes6:
+                        error6 = f"Ya existe otro motor con el S/N {sn_new}. Si es el mismo motor registrado dos veces, hay que resolverlo aparte."
+                    if error6 and sn_new:
+                        st.error(error6)
+
+                    confirmar6 = st.checkbox(f"Confirmo cambiar el S/N de {sn_old} a {sn_new or '…'} en el catálogo y en todo su historial", key=f"corr_sn_conf_{sn_old}")
+                    if st.button("💾 Corregir S/N", disabled=bool(error6) or not confirmar6, key="btn_corr_sn"):
+                        try:
+                            with engine.begin() as conn:
+                                conn.execute(text("UPDATE catalogo_equipos SET no_serie = :n WHERE codigo_equipo = :c AND TRIM(no_serie) = :o"),
+                                             {"n": sn_new, "c": cod6, "o": sn_old})
+                                for etq, tb, col in TABLAS_SN:
+                                    conn.execute(text(f"UPDATE {tb} SET {col} = :n WHERE TRIM({col}) = :o"), {"n": sn_new, "o": sn_old})
+                                registrar_movimiento(conn, sn_new, "Corrección de S/N", cod6, cod6, "", "",
+                                                     motivo=f"Corrección de S/N: {sn_old} → {sn_new}")
+                            limpiar_cache()
+                            flash(f"✅ S/N corregido: {sn_old} → {sn_new}. Se actualizó el catálogo y {sum(cuentas6.values())} registro(s) de historial.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ No se pudo corregir el S/N (no se cambió nada): {e}")
 
 
 # =========================================================
