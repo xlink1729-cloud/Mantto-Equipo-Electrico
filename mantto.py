@@ -222,7 +222,6 @@ def inicializar_bd():
             desbalance_v_fn FLOAT,
             i_a FLOAT, i_b FLOAT, i_c FLOAT,
             desbalance_i FLOAT,
-            v_n_tierra FLOAT DEFAULT 0.0,
             factor_carga FLOAT DEFAULT 0.0,
             estado VARCHAR(20),
             tecnico VARCHAR(100),
@@ -359,7 +358,6 @@ def inicializar_bd():
         "ALTER TABLE catalogo_equipos ADD COLUMN IF NOT EXISTS distancia_m FLOAT;",
         "ALTER TABLE catalogo_equipos ADD COLUMN IF NOT EXISTS estatus VARCHAR(30) DEFAULT 'Operativo';",
         "ALTER TABLE catalogo_equipos ADD COLUMN IF NOT EXISTS observaciones TEXT;",
-        "ALTER TABLE inspecciones_bombas ADD COLUMN IF NOT EXISTS v_n_tierra FLOAT DEFAULT 0.0;",
         "ALTER TABLE inspecciones_bombas ADD COLUMN IF NOT EXISTS factor_carga FLOAT DEFAULT 0.0;",
         "ALTER TABLE usuarios ALTER COLUMN password_hash TYPE VARCHAR(255);",
         "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS intentos_fallidos INT DEFAULT 0;",
@@ -1132,7 +1130,7 @@ def ajustar_eje_fecha(fig, df):
     return fig
 
 
-def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, col_serie=None):
+def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, col_serie=None, rango=None):
     """Línea de tendencia (fecha en `_f`) con líneas horizontales de límite [(valor, color, texto), ...]."""
     d = df.dropna(subset=[col_y])
     fig = go.Figure()
@@ -1146,10 +1144,12 @@ def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, c
         if val is not None and pd.notnull(val):
             fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
     fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=320, showlegend=bool(col_serie))
+    if rango:  # escala vertical elegida por el usuario (mín, máx)
+        fig.update_yaxes(range=list(rango))
     return ajustar_eje_fecha(fig, d)
 
 
-def figura_fases(df, columnas, titulo, ytitulo, limites=()):
+def figura_fases(df, columnas, titulo, ytitulo, limites=(), rango=None):
     """Una línea por fase (columnas = {campo: nombre}) a lo largo del tiempo; fecha en `_f`."""
     fig = go.Figure()
     for col, nombre in columnas.items():
@@ -1173,6 +1173,8 @@ def figura_fases(df, columnas, titulo, ytitulo, limites=()):
         if fuera:  # el límite existe pero está lejos: se indica en el título en lugar de aplastar la gráfica
             titulo = f"{titulo}  ({'; '.join(fuera)}, fuera de escala)"
     fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=340)
+    if rango:  # escala vertical elegida por el usuario (mín, máx); sustituye a la automática
+        fig.update_yaxes(range=list(rango))
     return ajustar_eje_fecha(fig, df)
 
 
@@ -1754,37 +1756,59 @@ if opcion == "Dashboard & KPIs":
                     m_t4.metric("Hot spot (°C)", f"{u:.1f}" if u is not None else "—", delta=f"{dlt:+.1f}" if dlt is not None else None, delta_color="inverse")
                     st.caption("El cambio se compara contra la lectura anterior del mismo motor (en rojo si sube).")
 
+                    # Escala vertical opcional por gráfica (por defecto, automática)
+                    rangos = {}
+                    with st.expander("📏 Escala de las gráficas (opcional)", expanded=False):
+                        st.caption("Por defecto cada gráfica ajusta su escala sola. Marca «Manual» para fijar el mínimo y el máximo del eje vertical.")
+                        for clave, nombre in (
+                            ("i_prom", "Corriente promedio (A)"), ("fc", "Factor de carga (%)"), ("desb_i", "Desbalance de corriente (%)"),
+                            ("i_fases", "Corriente por fase (A)"), ("v_ll", "Voltaje entre fases (V)"), ("v_fn", "Voltaje fase-neutro (V)"),
+                            ("hot", "Temperatura hot spot (°C)"), ("r40", "Resistencia a 40 °C (MΩ)"), ("pi", "Índice de polarización"),
+                        ):
+                            cm, cmin, cmax = st.columns([2, 1, 1])
+                            manual = cm.checkbox(f"{nombre}: Manual", key=f"esc_m_{clave}_{sn_t}")
+                            vmin = cmin.number_input("Mín", value=0.0, key=f"esc_lo_{clave}_{sn_t}", disabled=not manual, label_visibility="collapsed")
+                            vmax = cmax.number_input("Máx", value=100.0, key=f"esc_hi_{clave}_{sn_t}", disabled=not manual, label_visibility="collapsed")
+                            if manual and vmin < vmax:
+                                rangos[clave] = (vmin, vmax)
+                            else:
+                                rangos[clave] = None
+                                if manual:
+                                    cm.warning("El mínimo debe ser menor que el máximo; se usa escala automática.")
+
                     st.markdown("##### ⚡ Lecturas eléctricas")
                     if d_el.empty:
                         st.info("Sin inspecciones eléctricas en el periodo.")
                     else:
                         lim_i = [(fla_t, "#ef4444", f"FLA {fla_t:g} A")] if fla_t > 0 else []
-                        st.plotly_chart(figura_tendencia(d_el, "i_promedio", "Corriente promedio", "A", lim_i), use_container_width=True)
+                        st.plotly_chart(figura_tendencia(d_el, "i_promedio", "Corriente promedio", "A", lim_i, rango=rangos["i_prom"]), use_container_width=True)
                         if fla_t <= 0:
                             st.caption("Este motor no tiene corriente nominal en el catálogo; no se muestra su límite ni el factor de carga.")
                         else:
                             st.plotly_chart(figura_tendencia(
                                 d_el, "factor_carga", "Factor de carga", "%",
-                                [(UMBRALES["fc_adv"], "#eab308", "Adv. 100%"), (lim_fc_crit, "#ef4444", f"Crítico {lim_fc_crit:g}%")]),
+                                [(UMBRALES["fc_adv"], "#eab308", "Adv. 100%"), (lim_fc_crit, "#ef4444", f"Crítico {lim_fc_crit:g}%")],
+                                rango=rangos["fc"]),
                                 use_container_width=True)
                         st.plotly_chart(figura_tendencia(
                             d_el, "desbalance_i", "Desbalance de corriente", "%",
-                            [(UMBRALES["desb_i_adv"], "#eab308", "Adv. 5%"), (UMBRALES["desb_i_crit"], "#ef4444", "Crítico 10%")]),
+                            [(UMBRALES["desb_i_adv"], "#eab308", "Adv. 5%"), (UMBRALES["desb_i_crit"], "#ef4444", "Crítico 10%")],
+                            rango=rangos["desb_i"]),
                             use_container_width=True)
                         c_fa1, c_fa2 = st.columns(2)
                         with c_fa1:
                             st.plotly_chart(figura_fases(
                                 d_el, {"i_a": "Fase A", "i_b": "Fase B", "i_c": "Fase C"},
-                                "Corriente por fase", "A", [(fla_t, "#ef4444", f"FLA {fla_t:g} A")]),
+                                "Corriente por fase", "A", [(fla_t, "#ef4444", f"FLA {fla_t:g} A")], rango=rangos["i_fases"]),
                                 use_container_width=True)
                         with c_fa2:
                             st.plotly_chart(figura_fases(
                                 d_el, {"v_ab": "A-B", "v_bc": "B-C", "v_ca": "C-A"},
-                                "Voltaje entre fases (línea-línea)", "V"), use_container_width=True)
+                                "Voltaje entre fases (línea-línea)", "V", rango=rangos["v_ll"]), use_container_width=True)
                         if d_el[["v_an", "v_bn", "v_cn"]].notna().any().any():
                             st.plotly_chart(figura_fases(
                                 d_el, {"v_an": "A-N", "v_bn": "B-N", "v_cn": "C-N"},
-                                "Voltaje fase-neutro", "V"), use_container_width=True)
+                                "Voltaje fase-neutro", "V", rango=rangos["v_fn"]), use_container_width=True)
 
                     st.markdown("##### 🌡️ Termografía (hot spot por punto)")
                     if d_te.empty:
@@ -1793,7 +1817,7 @@ if opcion == "Dashboard & KPIs":
                         st.plotly_chart(figura_tendencia(
                             d_te, "hot_spot", "Temperatura máxima por punto de medición", "°C",
                             [(UMBRALES["termo_hot_adv"], "#eab308", "Adv. 70 °C"), (UMBRALES["termo_hot_crit"], "#ef4444", "Crítico 85 °C")],
-                            col_serie="punto_medicion"), use_container_width=True)
+                            col_serie="punto_medicion", rango=rangos["hot"]), use_container_width=True)
 
                     st.markdown("##### 🧪 Aislamiento")
                     if d_ai.empty:
@@ -1803,12 +1827,14 @@ if opcion == "Dashboard & KPIs":
                         with c_ai1:
                             st.plotly_chart(figura_tendencia(
                                 d_ai, "r_40c_mohm", "Resistencia corregida a 40 °C", "MΩ",
-                                [(UMBRALES["aisl_r40_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_r40_alerta"], "#eab308", "Alerta")]),
+                                [(UMBRALES["aisl_r40_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_r40_alerta"], "#eab308", "Alerta")],
+                                rango=rangos["r40"]),
                                 use_container_width=True)
                         with c_ai2:
                             st.plotly_chart(figura_tendencia(
                                 d_ai, "pi", "Índice de polarización (PI)", "PI",
-                                [(UMBRALES["aisl_pi_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_pi_min"], "#eab308", "Mínimo")]),
+                                [(UMBRALES["aisl_pi_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_pi_min"], "#eab308", "Mínimo")],
+                                rango=rangos["pi"]),
                                 use_container_width=True)
 
     with tab_pend:
