@@ -1106,6 +1106,45 @@ def filtrar_por_sn(df, col, sn):
     return df[df[col].astype(str).str.strip() == str(sn).strip()].copy()
 
 
+def recortar_por_fecha(df, col_fecha, desde):
+    """Filas con fecha >= desde (si desde es None, todas), ordenadas de la más antigua a la más reciente."""
+    if df is None or df.empty or col_fecha not in df.columns:
+        return pd.DataFrame()
+    d = df.copy()
+    d["_f"] = pd.to_datetime(d[col_fecha], errors="coerce")
+    d = d.dropna(subset=["_f"])
+    if desde is not None:
+        d = d[d["_f"] >= pd.Timestamp(desde)]
+    return d.sort_values("_f")
+
+
+def figura_tendencia(df, col_y, titulo, ytitulo, limites=(), color_serie=None, col_serie=None):
+    """Línea de tendencia (fecha en `_f`) con líneas horizontales de límite [(valor, color, texto), ...]."""
+    d = df.dropna(subset=[col_y])
+    fig = go.Figure()
+    if col_serie and col_serie in d.columns:
+        for nombre, g in d.groupby(col_serie):
+            fig.add_trace(go.Scatter(x=g["_f"], y=g[col_y], mode="lines+markers", name=str(nombre)))
+    else:
+        fig.add_trace(go.Scatter(x=d["_f"], y=d[col_y], mode="lines+markers", name=ytitulo,
+                                 line=dict(color=color_serie or "#0284c7")))
+    for val, color, texto in limites:
+        if val is not None and pd.notnull(val):
+            fig.add_hline(y=float(val), line_dash="dash", line_color=color, annotation_text=texto)
+    fig.update_layout(title=titulo, yaxis_title=ytitulo, xaxis_title=None, height=320,
+                      margin=dict(l=10, r=10, t=50, b=10), showlegend=bool(col_serie))
+    return fig
+
+
+def variacion_ultima_lectura(serie):
+    """(último valor, cambio contra la lectura anterior) de una serie ordenada; None si no hay datos."""
+    v = pd.to_numeric(serie, errors="coerce").dropna()
+    if v.empty:
+        return None, None
+    ult = float(v.iloc[-1])
+    return ult, (ult - float(v.iloc[-2]) if len(v) > 1 else None)
+
+
 def generar_pdf_hoja_vida(motor, df_mov, df_ev, df_insp, df_aisla, df_termo):
     """Hoja de vida de un motor (todo ligado a su S/N): placa, movimientos, eventos, inspecciones,
     pruebas de aislamiento y termografías. Devuelve un BytesIO con el PDF."""
@@ -1455,8 +1494,9 @@ if opcion == "Dashboard & KPIs":
 
     st.markdown("<br><br>", unsafe_allow_html=True)
 
-    tab_fleet, tab_radar, tab_scatter, tab_pend = st.tabs([
-        "🎛️ Estado de Equipos (Semáforo)", "📐 Diagrama Fasorial", "📈 Factor de Carga vs. Salud", "📌 Pendientes"
+    tab_fleet, tab_radar, tab_scatter, tab_tend, tab_pend = st.tabs([
+        "🎛️ Estado de Equipos (Semáforo)", "📐 Diagrama Fasorial", "📈 Factor de Carga vs. Salud",
+        "📉 Tendencia por Motor", "📌 Pendientes"
     ])
 
     # --- Semáforo por área ---
@@ -1631,6 +1671,97 @@ if opcion == "Dashboard & KPIs":
                 st.plotly_chart(fig_db, use_container_width=True)
 
     # --- Pendientes: se calcula con la información actual, sin depender del rango de fechas de arriba ---
+    # --- Tendencia de un motor a lo largo del tiempo (por S/N) ---
+    with tab_tend:
+        st.subheader("Tendencia de un motor en el tiempo")
+        st.caption("Muestra cómo evoluciona un solo motor (por S/N) para detectar deterioro antes de que falle. "
+                   "Solo usa lecturas capturadas con su S/N; las antiguas capturadas con el nombre de la posición no se mezclan.")
+        if df_equipos_todos.empty:
+            st.info("No hay equipos registrados en el catálogo.")
+        else:
+            cat_t = df_equipos_todos[df_equipos_todos["no_serie"].astype(str).str.strip() != ""].copy()
+            if cat_t.empty:
+                st.info("Ningún motor tiene S/N asignado todavía.")
+            else:
+                cat_t["_et"] = cat_t["no_serie"].astype(str).str.strip() + "  |  " + cat_t["codigo_equipo"].astype(str).str.strip()
+                opciones_t = sorted(cat_t["_et"].tolist())
+                c_t1, c_t2 = st.columns([2, 1])
+                sel_t = c_t1.selectbox("Motor (S/N | posición actual)", opciones_t, key="tend_motor")
+                periodo_t = c_t2.selectbox("Periodo", ["Últimos 3 meses", "Últimos 6 meses", "Último año", "Todo el historial"], index=2, key="tend_periodo")
+                dias_t = {"Últimos 3 meses": 90, "Últimos 6 meses": 180, "Último año": 365}.get(periodo_t)
+                desde_t = (pd.Timestamp(hoy()) - pd.Timedelta(days=dias_t)) if dias_t else None
+
+                fila_t = cat_t[cat_t["_et"] == sel_t].iloc[0]
+                sn_t = _s(fila_t["no_serie"]).strip()
+                fla_t = _f(fila_t.get("corriente_nom"))
+                lim_fc_crit = limite_critico_fc(fila_t.get("factor_servicio"))
+
+                d_el = recortar_por_fecha(filtrar_por_sn(df_insp_all, "equipo", sn_t), "fecha", desde_t)
+                d_te = recortar_por_fecha(filtrar_por_sn(obtener_termografias(), "equipo_id", sn_t), "fecha_inspeccion", desde_t)
+                d_ai = recortar_por_fecha(filtrar_por_sn(obtener_pruebas_aislamiento(), "equipo", sn_t), "fecha_hora", desde_t)
+
+                if d_el.empty and d_te.empty and d_ai.empty:
+                    st.info("Este motor no tiene lecturas en el periodo elegido.")
+                else:
+                    # Resumen de la última lectura contra la anterior
+                    m_t1, m_t2, m_t3, m_t4 = st.columns(4)
+                    u, dlt = variacion_ultima_lectura(d_el["i_promedio"]) if not d_el.empty else (None, None)
+                    m_t1.metric("Corriente prom. (A)", f"{u:.1f}" if u is not None else "—", delta=f"{dlt:+.1f}" if dlt is not None else None, delta_color="off")
+                    u, dlt = variacion_ultima_lectura(d_el["factor_carga"]) if not d_el.empty else (None, None)
+                    m_t2.metric("Factor de carga (%)", f"{u:.1f}" if u is not None else "—", delta=f"{dlt:+.1f}" if dlt is not None else None, delta_color="inverse")
+                    u, dlt = variacion_ultima_lectura(d_el["desbalance_i"]) if not d_el.empty else (None, None)
+                    m_t3.metric("Desbalance I (%)", f"{u:.2f}" if u is not None else "—", delta=f"{dlt:+.2f}" if dlt is not None else None, delta_color="inverse")
+                    u, dlt = variacion_ultima_lectura(d_te["hot_spot"]) if not d_te.empty else (None, None)
+                    m_t4.metric("Hot spot (°C)", f"{u:.1f}" if u is not None else "—", delta=f"{dlt:+.1f}" if dlt is not None else None, delta_color="inverse")
+                    st.caption("El cambio se compara contra la lectura anterior del mismo motor (en rojo si sube).")
+
+                    st.markdown("##### ⚡ Lecturas eléctricas")
+                    if d_el.empty:
+                        st.info("Sin inspecciones eléctricas en el periodo.")
+                    else:
+                        lim_i = [(fla_t, "#ef4444", f"FLA {fla_t:g} A")] if fla_t > 0 else []
+                        st.plotly_chart(figura_tendencia(d_el, "i_promedio", "Corriente promedio", "A", lim_i), use_container_width=True)
+                        if fla_t <= 0:
+                            st.caption("Este motor no tiene corriente nominal en el catálogo; no se muestra su límite ni el factor de carga.")
+                        else:
+                            st.plotly_chart(figura_tendencia(
+                                d_el, "factor_carga", "Factor de carga", "%",
+                                [(UMBRALES["fc_adv"], "#eab308", "Adv. 100%"), (lim_fc_crit, "#ef4444", f"Crítico {lim_fc_crit:g}%")]),
+                                use_container_width=True)
+                        st.plotly_chart(figura_tendencia(
+                            d_el, "desbalance_i", "Desbalance de corriente", "%",
+                            [(UMBRALES["desb_i_adv"], "#eab308", "Adv. 5%"), (UMBRALES["desb_i_crit"], "#ef4444", "Crítico 10%")]),
+                            use_container_width=True)
+                        st.plotly_chart(figura_tendencia(
+                            d_el, "v_n_tierra", "Voltaje neutro-tierra", "V",
+                            [(UMBRALES["v_nt_adv"], "#eab308", "Adv."), (UMBRALES["v_nt_crit"], "#ef4444", "Crítico")]),
+                            use_container_width=True)
+
+                    st.markdown("##### 🌡️ Termografía (hot spot por punto)")
+                    if d_te.empty:
+                        st.info("Sin termografías en el periodo.")
+                    else:
+                        st.plotly_chart(figura_tendencia(
+                            d_te, "hot_spot", "Temperatura máxima por punto de medición", "°C",
+                            [(UMBRALES["termo_hot_adv"], "#eab308", "Adv. 70 °C"), (UMBRALES["termo_hot_crit"], "#ef4444", "Crítico 85 °C")],
+                            col_serie="punto_medicion"), use_container_width=True)
+
+                    st.markdown("##### 🧪 Aislamiento")
+                    if d_ai.empty:
+                        st.info("Sin pruebas de aislamiento en el periodo.")
+                    else:
+                        c_ai1, c_ai2 = st.columns(2)
+                        with c_ai1:
+                            st.plotly_chart(figura_tendencia(
+                                d_ai, "r_40c_mohm", "Resistencia corregida a 40 °C", "MΩ",
+                                [(UMBRALES["aisl_r40_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_r40_alerta"], "#eab308", "Alerta")]),
+                                use_container_width=True)
+                        with c_ai2:
+                            st.plotly_chart(figura_tendencia(
+                                d_ai, "pi", "Índice de polarización (PI)", "PI",
+                                [(UMBRALES["aisl_pi_crit"], "#ef4444", "Crítico"), (UMBRALES["aisl_pi_min"], "#eab308", "Mínimo")]),
+                                use_container_width=True)
+
     with tab_pend:
         st.subheader("📌 Pendientes")
         st.caption("Se calcula con la información actual (no depende del rango de fechas de arriba). "
